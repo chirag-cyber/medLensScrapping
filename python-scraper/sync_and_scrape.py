@@ -713,8 +713,7 @@ class ScrapeAndSync:
             logger.warning(
                 f"No sane prices for '{query}' — keeping existing prices, "
                 f"skipping price rewrite.")
-            logger.info(f"Successfully scraped and synced '{query}'.\n")
-            return True
+            return False
 
         logger.info(f"Saving {len(priced)} prices to database...")
 
@@ -862,10 +861,7 @@ class ScrapeAndSync:
             finally:
                 await self.engine.shutdown_async()
 
-        try:
-            asyncio.run(_run())
-        except Exception as e:
-            logger.error(f"Error scraping {query}: {e}")
+        return asyncio.run(_run())
 
     def sync_all(self, skip: int = 0, update_clinical: bool = False, reset: bool = False):
         """Iterate through the database and update prices/clinical data for existing medicines, with checkpoints."""
@@ -996,14 +992,15 @@ class ScrapeAndSync:
             self.save_cursor(total_medicines, completed=True)
             logger.info("🏁 Sync cycle completed successfully! Next run will start from the beginning.")
 
-    def sync_claimed_batch(self, medicine_ids: list, run_id: str, update_clinical: bool = False) -> dict:
-        """Process an atomically claimed batch from db_queue.py."""
-        from db_queue import update_heartbeat, mark_sync_failure
-        
-        logger.info(f"Syncing batch of {len(medicine_ids)} medicines for run {run_id}...")
-        
-        object_ids = [ObjectId(mid) if isinstance(mid, str) else mid for mid in medicine_ids]
-        id_to_name = {doc["_id"]: doc.get("name") for doc in self.medicines_col.find({"_id": {"$in": object_ids}}, {"name": 1})}
+    def sync_claimed_batch(self, medicine_ids, run_id: str, update_clinical: bool = False) -> dict:
+        """Consume claimed IDs lazily, keeping one browser alive for the run.
+
+        The scheduled runner supplies an iterator that claims only the next item,
+        so waiting items cannot lose their leases during a long batch.
+        """
+        from db_queue import update_heartbeat, mark_sync_failure, is_storage_quota_error
+
+        logger.info("Syncing claimed medicines for run %s...", run_id)
         
         success_count = 0
         failure_count = 0
@@ -1011,15 +1008,17 @@ class ScrapeAndSync:
         async def _run_batch():
             nonlocal success_count, failure_count
             try:
-                for i, med_id in enumerate(object_ids):
-                    med_name = id_to_name.get(med_id)
+                for i, raw_id in enumerate(medicine_ids):
+                    med_id = ObjectId(raw_id) if isinstance(raw_id, str) else raw_id
+                    doc = self.medicines_col.find_one({"_id": med_id}, {"name": 1})
+                    med_name = doc.get("name") if doc else None
                     if not med_name:
                         logger.warning(f"Medicine {med_id} has no name in DB; marking failed.")
                         mark_sync_failure(self.db, med_id, run_id, "MEDICINE_NAME_NOT_FOUND")
                         failure_count += 1
                         continue
                         
-                    logger.info(f"Syncing [{i + 1}/{len(object_ids)}]: {med_name}")
+                    logger.info(f"Syncing [{i + 1}]: {med_name}")
                     update_heartbeat(self.db, med_id, run_id)
                     
                     try:
@@ -1030,6 +1029,8 @@ class ScrapeAndSync:
                             mark_sync_failure(self.db, med_id, run_id, "NO_VALID_MATCHES_SALT_CHECK")
                             failure_count += 1
                     except Exception as e:
+                        if is_storage_quota_error(e):
+                            raise
                         logger.exception(f"Error syncing {med_name}: {e}")
                         mark_sync_failure(self.db, med_id, run_id, str(e))
                         failure_count += 1
@@ -1043,7 +1044,7 @@ class ScrapeAndSync:
                     logger.warning(f"Browser shutdown error (ignoring): {e}")
 
         asyncio.run(_run_batch())
-        return {"total": len(object_ids), "success": success_count, "failed": failure_count}
+        return {"total": success_count + failure_count, "success": success_count, "failed": failure_count}
 
     def close(self):
         self.engine.close()

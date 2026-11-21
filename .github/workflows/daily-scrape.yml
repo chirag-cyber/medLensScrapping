@@ -1,7 +1,8 @@
 name: Daily Scrape
 
 # ────────────────────────────────────────────────────────────────────
-# Runs the MedLens price scraper on a schedule.
+# Refreshes medicines with recent user-search demand. Catalog Roll Sync
+# handles the rest of the catalog through persistent database queue state.
 #
 # Why GitHub Actions instead of Render?
 #   - 7 GB RAM (Render free = 512 MB → Chromium OOM)
@@ -21,6 +22,10 @@ on:
   # Manual trigger from GitHub UI (Actions tab → Run workflow)
   workflow_dispatch:
     inputs:
+      limit:
+        description: 'Max searched medicines to refresh'
+        type: number
+        default: 250
       update_clinical:
         description: 'Also re-fetch clinical fields'
         type: boolean
@@ -36,6 +41,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: medlens-hot-sync
+  cancel-in-progress: false
 
 jobs:
   scrape:
@@ -71,29 +80,23 @@ jobs:
         env:
           MONGO_URL: ${{ secrets.MONGO_URL }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SYNC_LIMIT: ${{ inputs.limit || 250 }}
+          UPDATE_CLINICAL: ${{ inputs.update_clinical }}
+          RUN_DEDUP: ${{ inputs.run_dedup }}
+          LLM_BACKFILL: ${{ inputs.llm_backfill }}
         run: |
-          # Build the CLI flags
-          FLAGS=""
-
-          # For scheduled (cron) runs: sync only, no dedup, no LLM
-          # For manual runs: respect the workflow_dispatch inputs
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${{ inputs.update_clinical }}" = "true" ]; then
-              FLAGS="$FLAGS --update-clinical"
-            fi
-            if [ "${{ inputs.run_dedup }}" != "true" ]; then
-              FLAGS="$FLAGS --no-dedup"
-            fi
-            if [ "${{ inputs.llm_backfill }}" = "true" ]; then
-              FLAGS="$FLAGS --llm-backfill"
-            fi
-          else
-            # Cron trigger: price sync only
-            FLAGS="--no-dedup"
+          FLAGS=(--mode hot --limit "$SYNC_LIMIT" --max-runtime-minutes 150)
+          if [ "$UPDATE_CLINICAL" = "true" ]; then
+            FLAGS+=(--update-clinical)
+          fi
+          if [ "$RUN_DEDUP" != "true" ]; then
+            FLAGS+=(--no-dedup)
+          fi
+          if [ "$LLM_BACKFILL" = "true" ]; then
+            FLAGS+=(--llm-backfill)
           fi
 
-          echo "Running: python scheduled_runner.py $FLAGS"
-          python scheduled_runner.py $FLAGS
+          python scheduled_runner.py "${FLAGS[@]}"
 
       - name: Upload scraper log
         if: always()

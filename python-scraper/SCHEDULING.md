@@ -5,6 +5,65 @@ entrypoint an external scheduler calls; you wire the trigger. This doc has
 paste-ready examples for **cron**, **systemd timers**, and **Windows Task
 Scheduler**.
 
+## GitHub Actions (current production schedule)
+
+All times below are the configured schedule; GitHub can delay scheduled jobs.
+
+| Workflow | Schedule (IST) | Work | Sync budget / job timeout |
+|----------|----------------|------|---------------------------|
+| Daily Scrape | Daily 08:45 | Up to 250 medicines with searches in the last 7 days | 150 / 180 minutes |
+| Hot Sync | Every 4 hours, starting 05:30 | Up to 250 medicines with recent search demand | 45 / 60 minutes |
+| Catalog Roll Sync | Daily 05:30 | Four shards, up to 400 medicines each, oldest sync first | 180 / 200 minutes |
+| Discovery Scrape | Daily 07:30 | Up to 50 qualified search misses | 75 / 90 minutes |
+
+Daily Scrape now uses `--mode hot`, rather than the legacy full-catalog loop.
+GitHub runners start with a fresh checkout, so a local checkpoint is not durable
+between runs. The queue in MongoDB preserves catalog progress across runners.
+Hot medicines become eligible again after 4 hours; successful catalog items after
+24 hours. READY records are also eligible. FAILED records still need investigation.
+
+Queue runners claim one medicine immediately before processing it, with one shared
+browser for the run. They stop claiming when their time budget expires and finish
+the current medicine. This is a cooperative budget, not a timeout on an individual
+request or on optional dedup/LLM stages. Unclaimed work stays available for the next
+run. These limits do not guarantee a full catalog refresh every day.
+Daily and Hot Sync share a GitHub concurrency group; each catalog shard and the
+discovery workflow also prevent overlapping runs of their own type.
+
+A nonzero failed count now fails the scheduled job. Discovery marks a search miss
+SCRAPED only after the scraper confirms success; no-match and failed searches stay
+PENDING_DISCOVERY with a 24-hour retry delay. Never-attempted misses run first,
+then older attempts rotate before demand is used as a tie breaker, so permanently
+failing popular queries cannot block new searches. A zero-item queue run logs that no prices
+were refreshed rather than implying that the catalog was synced.
+
+### Atlas storage failures
+
+If logs contain `you are over your space quota` or `Writes are blocked`, Atlas is
+rejecting database writes. The November 20 failures reported 512 MB used out of
+512 MB. Retrying a workflow cannot fix exhausted storage. Review Atlas storage
+usage across the cluster, archive/remove only data you have approved for cleanup,
+or increase the cluster's storage capacity. Avoid deleting current `medicines`,
+`prices`, user history, or queue state as an automatic workaround.
+
+The runner stops on an Atlas quota error and skips optional downstream stages.
+After restoring storage headroom and deploying the code, manually run Hot Sync
+with a small limit (for example, 5), confirm actual successes in `scheduler.log`,
+then check Catalog Roll Sync and Discovery Scrape. Expired claims from interrupted
+runs recover after 20 minutes. No automatic data deletion or retention policy is
+enabled by this fix.
+
+### Offline regression checks
+
+```bash
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -p test_scheduled_sync.py -v
+```
+
+The complete suite is `python -m unittest discover -s tests -v`.
+`test_implementation_contract.py` also requires `analytics_queue` from the separate
+medSave-India backend on `PYTHONPATH`; that backend is not bundled in this repository.
+
 ## What `scheduled_runner.py` does
 
 One command that:
@@ -30,6 +89,9 @@ One command that:
 | `--dedup-apply` | Sync pass + dedup that **writes** (merges duplicates) |
 | `--update-clinical` | Also re-fetch clinical fields during the sync pass |
 | `--llm-backfill` | Also run the Groq LLM side-effects backfill (`openai/gpt-oss-20b`); **writes prod and costs tokens**, off by default |
+| `--mode hot/shard/discover` | Use the database queue or qualified search misses instead of the legacy local checkpoint |
+| `--limit N` | Maximum items attempted in a queue/discovery run |
+| `--max-runtime-minutes N` | Stop claiming queue/discovery work after N minutes (default 45); current item finishes |
 
 ### Exit codes
 

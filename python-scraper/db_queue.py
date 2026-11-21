@@ -14,8 +14,24 @@ import uuid
 import logging
 from datetime import datetime, timedelta
 from pymongo import ReturnDocument, WriteConcern
+from pymongo.errors import OperationFailure
 
 logger = logging.getLogger(__name__)
+
+
+def is_storage_quota_error(error: Exception) -> bool:
+    """Atlas uses code 8000 for multiple errors; only classify storage failures."""
+    return isinstance(error, OperationFailure) and any(
+        phrase in str(error).lower()
+        for phrase in ("space quota", "storage quota", "writes are blocked")
+    )
+
+
+def _eligible_states(now, refresh_hours):
+    return {"$or": [
+        {"sync_status": "READY"},
+        {"sync_status": "SUCCESS", "last_synced_at": {"$lte": now - timedelta(hours=refresh_hours)}},
+    ]}
 
 
 def compute_hot_priority_score(demand_7d: int, demand_prior_7d: int, staleness_hours: float) -> float:
@@ -113,9 +129,10 @@ def recover_stale_in_progress(db, stale_timeout_sec: int = 1200):
         logger.warning(f"Swept and recovered {res.modified_count} stale runner claims.")
 
 
-def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, stale_timeout_sec: int = 1200) -> list:
+def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, stale_timeout_sec: int = 1200,
+                       exclude_ids=None) -> list:
     """
-    Atomically claims next READY batch for shard_id.
+    Atomically claims READY or day-old successful medicines for shard_id.
     """
     recover_stale_in_progress(db, stale_timeout_sec)
     now = datetime.utcnow()
@@ -125,7 +142,8 @@ def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, sta
         doc = db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority")).find_one_and_update(
             {
                 "shard_id": shard_id,
-                "sync_status": "READY"
+                "_id": {"$nin": list(exclude_ids or [])},
+                **_eligible_states(now, refresh_hours=24),
             },
             {
                 "$set": {
@@ -145,7 +163,8 @@ def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, sta
     return claimed_ids
 
 
-def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout_sec: int = 1200) -> list:
+def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout_sec: int = 1200,
+                           exclude_ids=None) -> list:
     """
     Selects and claims top priority hot medicines derived from 7-day demand and staleness.
     """
@@ -178,14 +197,23 @@ def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout
     ]
     
     hot_demand = list(db.demand_daily_buckets.aggregate(pipeline))
+    excluded = set(exclude_ids or [])
+    candidate_ids = [item["_id"] for item in hot_demand if item["_id"] not in excluded]
+    # One read for the whole candidate set, rather than up to 500 round trips
+    # every time the lazy runner claims its next medicine.
+    states = {doc["_id"]: doc for doc in db.medicine_sync_state.find({
+        "_id": {"$in": candidate_ids}, **_eligible_states(now, refresh_hours=4),
+    })} if candidate_ids else {}
     candidate_scores = []
     
     for item in hot_demand:
         med_id = item["_id"]
+        if med_id in excluded:
+            continue
         d7 = item.get("demand_7d", 0)
         dp = item.get("demand_prior_7d", 0)
         
-        state = db.medicine_sync_state.find_one({"_id": med_id, "sync_status": "READY"})
+        state = states.get(med_id)
         if state:
             last_sync = state.get("last_synced_at")
             staleness_h = (now - last_sync).total_seconds() / 3600.0 if last_sync else 168.0
@@ -193,12 +221,12 @@ def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout
             candidate_scores.append((score, med_id))
             
     candidate_scores.sort(key=lambda x: x[0], reverse=True)
-    target_ids = [cid for _, cid in candidate_scores[:batch_size]]
-    
     claimed = []
-    for med_id in target_ids:
+    for _, med_id in candidate_scores:
+        if len(claimed) >= batch_size:
+            break
         doc = db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority")).find_one_and_update(
-            {"_id": med_id, "sync_status": "READY"},
+            {"_id": med_id, **_eligible_states(now, refresh_hours=4)},
             {
                 "$set": {
                     "sync_status": "IN_PROGRESS",
@@ -274,7 +302,10 @@ def finalize_sync_atomic(client, db, med_id, run_id: str, price_entries: list, h
                 _write_prices_internal(db, med_id, run_id, price_entries, history_rows, now, session=session)
                 return True, "COMMITTED_TRANSACTION"
         except Exception as e:
-            session.abort_transaction()
+            # The transaction context already aborts when its body raises.
+            # Preserve the Atlas error so callers stop instead of retrying every item.
+            if is_storage_quota_error(e):
+                raise
             logger.error(f"Transaction aborted for {med_id}: {e}")
             return False, f"TRANSACTION_FAILED: {str(e)}"
 

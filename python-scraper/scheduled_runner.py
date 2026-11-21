@@ -42,6 +42,7 @@ import time
 import errno
 import logging
 import argparse
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -154,7 +155,7 @@ def release_lock():
 
 def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfill: bool,
         mode: str = "legacy", shard: int = 0, total_shards: int = 4, limit: int = None, run_id: str = None,
-        dry_run: bool = False) -> int:
+        dry_run: bool = False, max_runtime_minutes: float = 45) -> int:
     """Run the sync pass, then optional dedup. Returns a process exit code."""
     # Imported lazily so --help / lock-skip do not pay the MongoClient connect.
     from sync_and_scrape import ScrapeAndSync
@@ -163,6 +164,18 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
     t0 = time.time()
     failed = False
     drift_dead = []
+    deadline = time.monotonic() + max_runtime_minutes * 60
+    discovery_query = {
+        "status": "PENDING_DISCOVERY", "intent": "QUALIFIED_MEDICINE",
+        "$or": [
+            {"next_discovery_at": {"$exists": False}},
+            {"next_discovery_at": {"$lte": datetime.utcnow()}},
+        ],
+    }
+    # Never-attempted misses sort first, then rotate older attempts before
+    # using demand to break ties. A permanently failing popular query cannot
+    # monopolize every daily discovery run.
+    discovery_sort = [("last_discovery_attempt_at", 1), ("hit_count", -1), ("last_seen_at", -1)]
 
     logger.info("=" * 70)
     logger.info("Scheduled run START (mode=%s, shard=%d/%d, update_clinical=%s, dry_run=%s)",
@@ -205,56 +218,82 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
             elif mode == "discover":
                 actual_limit = limit or 10
                 misses = list(scraper.db.search_misses.find(
-                    {"status": "PENDING_DISCOVERY", "intent": "QUALIFIED_MEDICINE"}
-                ).sort([("hit_count", -1), ("last_seen_at", -1)]).limit(actual_limit))
+                    discovery_query
+                ).sort(discovery_sort).limit(actual_limit))
                 logger.info("[DRY-RUN] Found %d qualified search misses ready for discovery: %s",
                             len(misses), [m.get("raw_query") for m in misses[:5]])
             else:
                 logger.info("[DRY-RUN] Legacy mode checked: medicines in DB = %d", scraper.medicines_col.count_documents({}))
             logger.info("[DRY-RUN] Simulation successful. No external network requests executed.")
 
-        elif mode == "hot":
+        elif mode in ("hot", "shard"):
             import db_queue
             db_queue.initialize_sync_states_if_needed(scraper.db, total_shards=total_shards)
-            actual_limit = limit or 250
-            actual_run_id = run_id or f"hot_{uuid.uuid4().hex[:8]}"
-            logger.info("Claiming top hot/stale batch (limit=%d, run_id=%s)...", actual_limit, actual_run_id)
-            claimed = db_queue.claim_hot_batch_atomic(scraper.db, run_id=actual_run_id, batch_size=actual_limit)
-            logger.info("Claimed %d hot medicines. Beginning sync...", len(claimed))
-            stats = scraper.sync_claimed_batch(claimed, run_id=actual_run_id, update_clinical=update_clinical)
-            logger.info("Hot sync finished: %s", stats)
+            actual_limit = limit or (250 if mode == "hot" else 400)
+            actual_run_id = run_id or f"{mode}_{uuid.uuid4().hex[:8]}"
 
-        elif mode == "shard":
-            import db_queue
-            db_queue.initialize_sync_states_if_needed(scraper.db, total_shards=total_shards)
-            actual_limit = limit or 400
-            actual_run_id = run_id or f"shard{shard}_{uuid.uuid4().hex[:8]}"
-            logger.info("Claiming shard %d batch (limit=%d, run_id=%s)...", shard, actual_limit, actual_run_id)
-            claimed = db_queue.claim_batch_atomic(scraper.db, shard_id=shard, run_id=actual_run_id, batch_size=actual_limit)
-            logger.info("Claimed %d shard medicines. Beginning sync...", len(claimed))
-            stats = scraper.sync_claimed_batch(claimed, run_id=actual_run_id, update_clinical=update_clinical)
-            logger.info("Shard sync finished: %s", stats)
+            def claimed_ids():
+                attempted = []
+                while len(attempted) < actual_limit:
+                    if time.monotonic() >= deadline:
+                        logger.info("Time budget reached; unclaimed medicines remain eligible for the next run.")
+                        break
+                    if mode == "hot":
+                        claimed = db_queue.claim_hot_batch_atomic(
+                            scraper.db, actual_run_id, batch_size=1, exclude_ids=attempted)
+                    else:
+                        claimed = db_queue.claim_batch_atomic(
+                            scraper.db, shard, actual_run_id, batch_size=1, exclude_ids=attempted)
+                    if not claimed:
+                        break
+                    attempted.extend(claimed)
+                    yield claimed[0]
+
+            stats = scraper.sync_claimed_batch(claimed_ids(), run_id=actual_run_id, update_clinical=update_clinical)
+            logger.info("%s sync finished: %s", mode.capitalize(), stats)
+            failed = stats["failed"] > 0
+            if stats["total"] == 0:
+                logger.warning("No eligible %s medicines; no prices were refreshed this run.", mode)
 
         elif mode == "discover":
-            from pipeline.ingestion_gate import promote_to_canonical
+            from db_queue import is_storage_quota_error
             actual_limit = limit or 50
             logger.info("Querying qualified search misses (limit=%d)...", actual_limit)
             misses = list(scraper.db.search_misses.find(
-                {"status": "PENDING_DISCOVERY", "intent": "QUALIFIED_MEDICINE"}
-            ).sort([("hit_count", -1), ("last_seen_at", -1)]).limit(actual_limit))
+                discovery_query
+            ).sort(discovery_sort).limit(actual_limit))
             logger.info("Discovered %d pending qualified misses to scrape.", len(misses))
             
             for miss in misses:
+                if time.monotonic() >= deadline:
+                    logger.info("Time budget reached; remaining search misses stay pending.")
+                    break
                 q = miss["raw_query"]
+                attempted_at = datetime.utcnow()
                 try:
                     logger.info("Discovery scraping query: '%s'", q)
-                    scraper.scrape_new(q)
-                    scraper.db.search_misses.update_one(
-                        {"_id": miss["_id"]},
-                        {"$set": {"status": "SCRAPED"}}
-                    )
+                    if scraper.scrape_new(q):
+                        scraper.db.search_misses.update_one(
+                            {"_id": miss["_id"]},
+                            {"$set": {"status": "SCRAPED", "last_discovery_attempt_at": attempted_at},
+                             "$inc": {"discovery_attempts": 1},
+                             "$unset": {"next_discovery_at": "", "last_discovery_error": ""}}
+                        )
+                        continue
+                    error_reason = "NO_VALIDATED_PRICES"
                 except Exception as e:
-                    logger.error("Failed to scrape discovered miss '%s': %s", q, e)
+                    if is_storage_quota_error(e):
+                        raise
+                    error_reason = str(e)[:500]
+                failed = True
+                scraper.db.search_misses.update_one(
+                    {"_id": miss["_id"]},
+                    {"$set": {"last_discovery_attempt_at": attempted_at,
+                              "next_discovery_at": attempted_at + timedelta(hours=24),
+                              "last_discovery_error": error_reason},
+                     "$inc": {"discovery_attempts": 1}}
+                )
+                logger.warning("Discovery failed for '%s': %s; retry eligible after 24 hours.", q, error_reason)
 
         else:
             # Legacy whole-catalog file-checkpointed pass
@@ -266,6 +305,11 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
             logger.error("%d platform(s) DEAD this run: %s", len(drift_dead), ", ".join(a[0] for a in drift_dead))
     except Exception as e:
         failed = True
+        from db_queue import is_storage_quota_error
+        if is_storage_quota_error(e):
+            logger.error("MongoDB Atlas storage quota exhausted: writes are blocked. "
+                         "Free reviewed/archived data or increase cluster storage in Atlas before rerunning. "
+                         "This runner does not delete database records automatically.")
         logger.exception("Sync pass FAILED: %s", e)
     finally:
         try:
@@ -274,7 +318,7 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
             logger.warning("scraper.close() error (ignoring): %s", e)
 
     # ── Stage 2: dedup (dry-run unless explicitly applied) ──
-    if do_dedup and mode in ("legacy", "shard"):
+    if not failed and do_dedup and mode in ("legacy", "shard", "hot"):
         try:
             from dedup_medicines import report_and_apply
             mode_str = "APPLY (writes)" if dedup_apply else "DRY-RUN (report only)"
@@ -286,7 +330,7 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
             logger.exception("Dedup FAILED: %s", e)
 
     # ── Stage 3: LLM side-effects backfill (opt-in, writes) ──
-    if do_llm_backfill:
+    if not failed and do_llm_backfill:
         try:
             logger.info("Running LLM side-effects backfill (openai/gpt-oss-20b)...")
             from enrichment import llm_side_effects_fix
@@ -316,6 +360,8 @@ def main():
     ap.add_argument("--shard", type=int, default=0, help="Shard index (0..total_shards-1) for shard mode")
     ap.add_argument("--total-shards", type=int, default=4, help="Total number of parallel shards")
     ap.add_argument("--limit", type=int, default=None, help="Maximum medicines to process in this run")
+    ap.add_argument("--max-runtime-minutes", type=float, default=45,
+                    help="Stop claiming queue/discovery work after this budget; allow time for the current item to finish")
     ap.add_argument("--run-id", type=str, default=None, help="Explicit runner UUID/Identifier")
     ap.add_argument("--update-clinical", action="store_true",
                     help="Also force re-fetch of clinical fields during the sync pass.")
@@ -328,6 +374,12 @@ def main():
     ap.add_argument("--llm-backfill", action="store_true",
                     help="Also run the Groq LLM side-effects backfill.")
     args = ap.parse_args()
+    if args.limit is not None and args.limit <= 0:
+        ap.error("--limit must be positive")
+    if args.max_runtime_minutes <= 0:
+        ap.error("--max-runtime-minutes must be positive")
+    if args.total_shards <= 0 or not 0 <= args.shard < args.total_shards:
+        ap.error("--shard must be in 0..total-shards-1 and --total-shards must be positive")
 
     _configure_logging()
 
@@ -346,6 +398,7 @@ def main():
             limit=args.limit,
             run_id=args.run_id,
             dry_run=args.dry_run,
+            max_runtime_minutes=args.max_runtime_minutes,
         )
     except Exception as e:
         logger.exception("Unhandled error in scheduled run: %s", e)

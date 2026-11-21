@@ -18,6 +18,9 @@ jobs:
   sharded-sync:
     runs-on: ubuntu-latest
     timeout-minutes: 200
+    concurrency:
+      group: medlens-shard-${{ matrix.shard }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -51,9 +54,9 @@ jobs:
         working-directory: python-scraper
         env:
           MONGO_URL: ${{ secrets.MONGO_URL }}
+          SYNC_LIMIT: ${{ inputs.limit_per_shard || 400 }}
         run: |
-          LIMIT=${{ inputs.limit_per_shard || 400 }}
-          python scheduled_runner.py --mode shard --shard ${{ matrix.shard }} --total-shards 4 --limit $LIMIT --no-dedup
+          python scheduled_runner.py --mode shard --shard ${{ matrix.shard }} --total-shards 4 --limit "$SYNC_LIMIT" --max-runtime-minutes 180 --no-dedup
 
       - name: Upload shard log
         if: always()
