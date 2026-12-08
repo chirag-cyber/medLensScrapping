@@ -15,8 +15,12 @@ name: Daily Scrape
 # ────────────────────────────────────────────────────────────────────
 
 on:
+  # Run twice daily at 05:30 UTC (11:00 IST) and 17:30 UTC (23:00 IST),
+  # staggered away from catalog-roll-sync (00:00 UTC), discovery-scrape (02:00 UTC),
+  # and hot-sync (00/04/08/12/16/20:00 UTC) so runner concurrency stays low.
+  schedule:
+    - cron: '30 5,17 * * *'
   # Manual trigger from GitHub UI (Actions tab → Run workflow).
-  # Scheduled priority refreshes are handled by hot-sync.yml.
   workflow_dispatch:
     inputs:
       mode:
@@ -49,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: medlens-hot-sync
+  group: medlens-daily-scrape
   cancel-in-progress: false
 
 jobs:
@@ -114,7 +118,19 @@ jobs:
             FLAGS+=(--llm-backfill)
           fi
 
+          set +e
           python scheduled_runner.py "${FLAGS[@]}"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning::Partial platform drift detected (exit code 3); scraped prices from healthy platforms were saved."
+            exit 0
+          fi
+          if [ "$rc" -eq 2 ]; then
+            echo "::notice::Another scheduled run holds the lock (exit code 2); skipping."
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Upload scraper log
         if: always()
