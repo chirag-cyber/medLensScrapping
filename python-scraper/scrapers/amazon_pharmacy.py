@@ -1,3 +1,4 @@
+import json
 import re
 import logging
 from typing import List, Dict
@@ -124,7 +125,7 @@ class AmazonPharmacyScraper(BaseScraper, PharmacyScraper):
                 offscreen = mrp_tag.find('span', class_='a-offscreen')
                 if offscreen:
                     parsed_mrp = _parse_price(offscreen.get_text(strip=True))
-                    if parsed_mrp > 0:
+                    if parsed_mrp >= sale_price:
                         mrp = parsed_mrp
 
             if sale_price == 0:
@@ -169,5 +170,4 @@ if __name__ == "__main__":
         results = scraper.search_medicine(query)
         print(f"Found {len(results)} results.")
         for r in results[:3]:
-            import json
             print(json.dumps(r, indent=2))

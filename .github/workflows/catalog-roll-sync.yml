@@ -9,7 +9,7 @@ on:
       limit_per_shard:
         description: 'Limit per shard'
         type: number
-        default: 400
+        default: 160
 
 permissions:
   contents: read
@@ -17,14 +17,14 @@ permissions:
 jobs:
   sharded-sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 200
+    timeout-minutes: 150
     concurrency:
       group: medlens-shard-${{ matrix.shard }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
 
     steps:
       - name: Checkout repository
@@ -47,16 +47,27 @@ jobs:
         working-directory: python-scraper
         run: pip install -r requirements.txt
 
-      - name: Install Playwright Chromium (with system deps)
-        run: playwright install --with-deps chromium
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('python-scraper/requirements.txt') }}
+
+      - name: Install Playwright Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: playwright install chromium
+
+      - name: Install Playwright system dependencies
+        run: playwright install-deps chromium
 
       - name: Run Shard Sync
         working-directory: python-scraper
         env:
           MONGO_URL: ${{ secrets.MONGO_URL }}
-          SYNC_LIMIT: ${{ inputs.limit_per_shard || 400 }}
+          SYNC_LIMIT: ${{ inputs.limit_per_shard || 160 }}
         run: |
-          python scheduled_runner.py --mode shard --shard ${{ matrix.shard }} --total-shards 4 --limit "$SYNC_LIMIT" --max-runtime-minutes 180 --no-dedup
+          python scheduled_runner.py --mode shard --shard ${{ matrix.shard }} --total-shards 8 --limit "$SYNC_LIMIT" --max-runtime-minutes 120 --no-dedup
 
       - name: Upload shard log
         if: always()

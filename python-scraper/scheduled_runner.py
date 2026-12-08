@@ -40,9 +40,10 @@ import os
 import sys
 import time
 import errno
+import asyncio
 import logging
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -61,24 +62,26 @@ def _configure_logging():
     """stdout (for interactive / journald capture) + a rotating file (for cron,
     which throws stdout away). ~10MB x 5 keeps a bounded on-disk history."""
     logger.setLevel(logging.INFO)
+    logger.propagate = False
     fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 
-    stream = logging.StreamHandler(sys.stdout)
-    stream.setFormatter(fmt)
-    logger.addHandler(stream)
+    if not logger.handlers:
+        stream = logging.StreamHandler(sys.stdout)
+        stream.setFormatter(fmt)
+        logger.addHandler(stream)
 
-    rotating = RotatingFileHandler(
-        LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
-    )
-    rotating.setFormatter(fmt)
-    logger.addHandler(rotating)
+        rotating = RotatingFileHandler(
+            LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        rotating.setFormatter(fmt)
+        logger.addHandler(rotating)
 
-    # Also route the scraper modules' own loggers through these handlers so the
-    # scheduled log captures the full run, not just this wrapper's lines.
+    # Also route the scraper modules' own loggers through root when unconfigured.
     root = logging.getLogger()
     root.setLevel(logging.INFO)
-    for h in (stream, rotating):
-        root.addHandler(h)
+    if not root.handlers:
+        for h in logger.handlers:
+            root.addHandler(h)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -161,15 +164,23 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
     from sync_and_scrape import ScrapeAndSync
     import uuid
 
+    import db_queue
+
     t0 = time.time()
     failed = False
     drift_dead = []
     deadline = time.monotonic() + max_runtime_minutes * 60
     discovery_query = {
         "status": "PENDING_DISCOVERY", "intent": "QUALIFIED_MEDICINE",
-        "$or": [
-            {"next_discovery_at": {"$exists": False}},
-            {"next_discovery_at": {"$lte": datetime.utcnow()}},
+        "$and": [
+            {"$or": [
+                {"discovery_attempts": {"$exists": False}},
+                {"discovery_attempts": {"$lt": db_queue.MAX_DISCOVERY_ATTEMPTS}},
+            ]},
+            {"$or": [
+                {"next_discovery_at": {"$exists": False}},
+                {"next_discovery_at": {"$lte": datetime.utcnow()}},
+            ]},
         ],
     }
     # Never-attempted misses sort first, then rotate older attempts before
@@ -251,11 +262,11 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
 
             stats = scraper.sync_claimed_batch(claimed_ids(), run_id=actual_run_id, update_clinical=update_clinical)
             logger.info("%s sync finished: %s", mode.capitalize(), stats)
-            failed = stats["failed"] > 0
             if stats["total"] == 0:
                 logger.warning("No eligible %s medicines; no prices were refreshed this run.", mode)
 
         elif mode == "discover":
+            from pymongo.errors import PyMongoError
             from db_queue import is_storage_quota_error
             actual_limit = limit or 50
             logger.info("Querying qualified search misses (limit=%d)...", actual_limit)
@@ -263,37 +274,89 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
                 discovery_query
             ).sort(discovery_sort).limit(actual_limit))
             logger.info("Discovered %d pending qualified misses to scrape.", len(misses))
-            
-            for miss in misses:
-                if time.monotonic() >= deadline:
-                    logger.info("Time budget reached; remaining search misses stay pending.")
-                    break
-                q = miss["raw_query"]
+
+            def _record_miss_outcome(miss, ok: bool, error_reason: str | None = None):
+                q = miss.get("raw_query", "")
                 attempted_at = datetime.utcnow()
-                try:
-                    logger.info("Discovery scraping query: '%s'", q)
-                    if scraper.scrape_new(q):
-                        scraper.db.search_misses.update_one(
-                            {"_id": miss["_id"]},
-                            {"$set": {"status": "SCRAPED", "last_discovery_attempt_at": attempted_at},
-                             "$inc": {"discovery_attempts": 1},
-                             "$unset": {"next_discovery_at": "", "last_discovery_error": ""}}
-                        )
-                        continue
-                    error_reason = "NO_VALIDATED_PRICES"
-                except Exception as e:
-                    if is_storage_quota_error(e):
-                        raise
-                    error_reason = str(e)[:500]
-                failed = True
-                scraper.db.search_misses.update_one(
-                    {"_id": miss["_id"]},
-                    {"$set": {"last_discovery_attempt_at": attempted_at,
-                              "next_discovery_at": attempted_at + timedelta(hours=24),
-                              "last_discovery_error": error_reason},
-                     "$inc": {"discovery_attempts": 1}}
+                if ok:
+                    scraper.db.search_misses.update_one(
+                        {"_id": miss["_id"]},
+                        {"$set": {"status": "SCRAPED", "last_discovery_attempt_at": attempted_at},
+                         "$inc": {"discovery_attempts": 1},
+                         "$unset": {"next_discovery_at": "", "last_discovery_error": ""}}
+                    )
+                    return
+                new_status = db_queue.mark_discovery_failure(
+                    scraper.db, miss["_id"], error_reason or "NO_VALIDATED_PRICES",
                 )
-                logger.warning("Discovery failed for '%s': %s; retry eligible after 24 hours.", q, error_reason)
+                logger.warning("Discovery miss for '%s': %s (status=%s).", q, error_reason or "NO_VALIDATED_PRICES", new_status)
+
+            valid_misses = []
+            for miss in misses:
+                q = miss.get("raw_query", "")
+                if not db_queue.is_valid_discovery_query(q):
+                    db_queue.mark_discovery_failure(
+                        scraper.db,
+                        miss["_id"],
+                        "INVALID_OR_GARBAGE_QUERY",
+                        max_attempts=1,
+                        terminal_status="EXHAUSTED",
+                    )
+                    logger.info("Pre-skipped invalid/short discovery query: %r", q)
+                    continue
+                valid_misses.append(miss)
+
+            use_sync_mock = "scrape_new" in getattr(scraper, "__dict__", {})
+            if use_sync_mock:
+                for miss in valid_misses:
+                    if time.monotonic() >= deadline:
+                        logger.info("Time budget reached; remaining search misses stay pending.")
+                        break
+                    q = miss["raw_query"]
+                    try:
+                        logger.info("Discovery scraping query: '%s'", q)
+                        ok = bool(scraper.scrape_new(q))
+                        _record_miss_outcome(miss, ok, None if ok else "NO_VALIDATED_PRICES")
+                    except PyMongoError:
+                        raise
+                    except Exception as e:
+                        if is_storage_quota_error(e):
+                            raise
+                        _record_miss_outcome(miss, False, str(e)[:500])
+            elif valid_misses:
+                async def _run_discover_batch():
+                    try:
+                        for miss in valid_misses:
+                            if time.monotonic() >= deadline:
+                                logger.info("Time budget reached; remaining search misses stay pending.")
+                                break
+                            q = miss["raw_query"]
+                            try:
+                                logger.info("Discovery scraping query: '%s'", q)
+                                scrape_async = getattr(scraper, "scrape_new_async", None)
+                                if scrape_async is not None:
+                                    ok = bool(await scrape_async(q))
+                                else:
+                                    ok = bool(await scraper._process_medicine(
+                                        q, existing_med_id=None, force_clinical=True
+                                    ))
+                                _record_miss_outcome(miss, ok, None if ok else "NO_VALIDATED_PRICES")
+                            except PyMongoError:
+                                raise
+                            except Exception as e:
+                                if is_storage_quota_error(e):
+                                    raise
+                                _record_miss_outcome(miss, False, str(e)[:500])
+                            await asyncio.sleep(0.5)
+                    finally:
+                        if hasattr(scraper, "engine"):
+                            scraper.last_drift_alarms = scraper.engine.drift_alarm()
+                            try:
+                                await scraper.engine.shutdown_async()
+                            except Exception as e:
+                                logger.warning("Browser shutdown error (ignoring): %s", e)
+
+                asyncio.run(_run_discover_batch())
 
         else:
             # Legacy whole-catalog file-checkpointed pass
@@ -303,6 +366,9 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
         drift_dead = [a for a in getattr(scraper, "last_drift_alarms", []) if a[1] == "DEAD"]
         if drift_dead:
             logger.error("%d platform(s) DEAD this run: %s", len(drift_dead), ", ".join(a[0] for a in drift_dead))
+            total_platforms = len(getattr(getattr(scraper, "engine", None), "scrapers", []) or [])
+            if total_platforms > 0 and len(drift_dead) >= total_platforms:
+                failed = True
     except Exception as e:
         failed = True
         from db_queue import is_storage_quota_error

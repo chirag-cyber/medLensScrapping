@@ -1,11 +1,19 @@
 import asyncio
 import logging
 import re
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from scrapers.playwright_base import PlaywrightBaseScraper
 from scrapers.interface import PharmacyScraper, text_in_stock, img_src_from_soup
 
 logger = logging.getLogger(__name__)
+
+_APOLLO_SKIP_EXACT = {"add", "rx", "tube", "bottle", "strip", "box", "jar", "coupons", "bestseller", "out of stock", "notify me", "sold out"}
+_APOLLO_PACK_ONLY_RE = re.compile(
+    r'^\d+(?:\.\d+)?\s*(?:tablet|tab|capsule|cap|ml|l|gm|g|mg|sachet|vial|drop|cream|gel|ointment|syrup|solution|suspension|powder|spray|pc|piece)s?'
+    r'(?:\s+(?:tablet|tab|capsule|cap|cream|gel|ointment|syrup|solution|suspension|powder|spray|bottle|tube|strip|pack|sachet)s?)?$',
+    re.IGNORECASE,
+)
+
 
 class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
     """
@@ -26,6 +34,104 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
 
     async def search_async(self, query: str) -> List[Dict]:
         return await self.retry_search(lambda: self._search_once(query))
+
+    @staticmethod
+    def extract_title(text_blocks: List[str], product_url: str = "") -> str:
+        """Select the real medicine title from Apollo card strings, skipping UI badges and pure pack labels."""
+        for t in text_blocks:
+            low = t.lower().strip()
+            if len(t) <= 4 or low in _APOLLO_SKIP_EXACT:
+                continue
+            if t.startswith(('₹', '(₹', '\u20b9', '(\u20b9')) or '•' in t:
+                continue
+            if re.match(r'^(?:extra|flat|get|save)\b.*(?:off|cashback|%)', low):
+                continue
+            if _APOLLO_PACK_ONLY_RE.match(low):
+                continue
+            return t
+        if product_url:
+            slug = product_url.rstrip('/').rsplit('/', 1)[-1]
+            cleaned = re.sub(r'-[a-z0-9]{1,3}$', '', slug).replace('-', ' ').strip()
+            if cleaned:
+                return cleaned.title()
+        return text_blocks[0] if text_blocks else ""
+
+    @staticmethod
+    def extract_prices(full_text: str) -> Tuple[float, float]:
+        """
+        Extract (mrp, sale_price) from an Apollo card text while filtering out
+        per-unit rates (e.g. '₹2.50/tablet') and promo/savings figures ('Save ₹22').
+        """
+        if not full_text:
+            return 0.0, 0.0
+
+        # Remove per-unit prices (₹2.50/tab, ₹1.20 / capsule) and promotional amounts
+        cleaned = re.sub(
+            r'[\u20b9₹]\s*[\d,]+(?:\.\d+)?\s*(?:/|per)\s*'
+            r'(?:tab(?:let)?s?|cap(?:sule)?s?|unit|ml|gm|g|strip|pc|piece|sachet|drop)s?\b',
+            ' ', full_text, flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r'(?:(?:extra|get|flat|upto|up\s+to|win|earn)\s+)?'
+            r'[\u20b9₹]\s*[\d,]+(?:\.\d+)?\s*(?:off|cashback|saved|savings)\b',
+            ' ', cleaned, flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r'\b(?:save|saved|savings|extra|get|flat|upto|up\s+to|cashback|discount|orders?\s+above)\b'
+            r'(?:\s+(?:of|rs\.?|on))?\s*[\u20b9₹]\s*[\d,]+(?:\.\d+)?',
+            ' ', cleaned, flags=re.IGNORECASE,
+        )
+
+        mrp_explicit = 0.0
+        mrp_match = re.search(
+            r'\bMRP\b\s*:?\s*(?:rs\.?|[\u20b9₹])?\s*([\d,]+(?:\.\d+)?)',
+            cleaned, flags=re.IGNORECASE,
+        )
+        if mrp_match:
+            try:
+                mrp_explicit = float(mrp_match.group(1).replace(',', ''))
+            except ValueError:
+                mrp_explicit = 0.0
+
+        raw_prices = re.findall(r'[\u20b9₹]\s*([\d,]+(?:\.\d+)?)', cleaned)
+        candidates = []
+        for p in raw_prices:
+            try:
+                val = float(p.replace(',', ''))
+                if val > 0:
+                    candidates.append(val)
+            except ValueError:
+                continue
+
+        if mrp_explicit > 0:
+            plausible_sales = [
+                p for p in candidates
+                if p <= mrp_explicit and p >= mrp_explicit * 0.1
+            ]
+            # Prefer a strictly lower price than MRP if both discounted + MRP appear
+            discounted = [p for p in plausible_sales if p < mrp_explicit]
+            if discounted:
+                return mrp_explicit, min(discounted)
+            if plausible_sales:
+                return mrp_explicit, min(plausible_sales)
+            return mrp_explicit, mrp_explicit
+
+        if not candidates:
+            return 0.0, 0.0
+
+        vals = sorted(set(candidates))
+        if len(vals) >= 2 and vals[-1] > vals[0] * 10:
+            realistic = [p for p in vals if p >= vals[-1] * 0.1]
+            if realistic:
+                vals = realistic
+
+        if len(vals) >= 2:
+            sale_price = vals[0]
+            mrp_candidates = [p for p in vals if p <= sale_price * 10]
+            mrp = mrp_candidates[-1] if mrp_candidates else vals[-1]
+            return mrp, sale_price
+
+        return vals[0], vals[0]
 
     async def _search_once(self, query: str) -> List[Dict]:
         url = f"{self.BASE_URL}/search-medicines/{query.replace(' ', '%20')}"
@@ -48,16 +154,16 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, 'lxml')
         
-        # Apollo product cards - more robust selectors
+        # Apollo product cards — prefer single-product cards (must contain exactly 1 product link)
+        # so an outer layout grid wrapper can never bleed prices from sibling cards.
         cards = []
-        # Try finding by div containers that look like product cards
-        containers = soup.find_all('div', class_=lambda c: c and ('ProductCard' in c or 'grid' in c.lower()))
+        containers = soup.find_all('div', class_=lambda c: c and 'ProductCard' in c)
         for container in containers:
-            link = container.find('a', href=lambda h: h and ('/otc/' in h or '/medicine/' in h))
-            if link:
+            links = container.find_all('a', href=lambda h: h and ('/otc/' in h or '/medicine/' in h))
+            if len(links) == 1:
                 cards.append(container)
-        
-        # If still no cards, just take all relevant links
+
+        # Fallback: take each product link directly (wraps a single card cleanly on Apollo)
         if not cards:
             cards = soup.find_all('a', href=lambda h: h and ('/otc/' in h or '/medicine/' in h))
             
@@ -67,57 +173,35 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
         for card in cards:
             # Handle case where card is the link or contains the link
             link_tag = card if card.name == 'a' else card.find('a')
-            if not link_tag: continue
-            
+            if not link_tag:
+                continue
+
             product_url = link_tag.get('href')
+            if not product_url:
+                continue
             if not product_url.startswith('http'):
                 product_url = f"{self.BASE_URL}{product_url}"
-                
-            if product_url in seen_urls: continue
+
+            if product_url in seen_urls:
+                continue
             seen_urls.add(product_url)
-            
+
             # Text extraction
             text_blocks = [t.strip() for t in card.strings if t.strip()]
-            if not text_blocks: continue
-            
-            name = ""
-            for t in text_blocks:
-                if len(t) > 5 and not t.startswith('₹') and not t.startswith('(₹'):
-                    name = t
-                    break
-            if not name:
-                 name = text_blocks[0]
-            
-            full_text = " ".join(text_blocks)
-            
-            # Find prices (Apollo uses ₹)
-            prices = re.findall(r'[\u20b9₹]\s*([\d.]+)', full_text)
-            
-            mrp = 0.0
-            sale_price = 0.0
-            
-            if prices:
-                parsed_prices = [float(p) for p in prices]
-                # Filter out absurdly high promotional values (e.g. cashback, extra savings)
-                valid_prices = []
-                for p in parsed_prices:
-                    # Ignore random high numbers that aren't realistic for a single strip 
-                    # unless they are the only number
-                    valid_prices.append(p)
-                
-                valid_prices.sort()
-                
-                # Usually smallest is sale price, largest is MRP
-                if len(valid_prices) >= 2:
-                    sale_price = valid_prices[0]
-                    # MRP shouldn't be more than 10x the sale price (avoids picking up 'save ₹609')
-                    mrp_candidates = [p for p in valid_prices if p <= sale_price * 10]
-                    mrp = mrp_candidates[-1] if mrp_candidates else valid_prices[-1]
-                elif valid_prices:
-                    sale_price = valid_prices[0]
-                    mrp = sale_price
+            if not text_blocks:
+                continue
 
-            if sale_price <= 0: continue
+            name = self.extract_title(text_blocks, product_url)
+            if not name:
+                continue
+
+            full_text = " ".join(text_blocks)
+
+            # Find prices (Apollo uses ₹)
+            mrp, sale_price = self.extract_prices(full_text)
+
+            if sale_price <= 0:
+                continue
             
             # Pack size
             pack_size = ""

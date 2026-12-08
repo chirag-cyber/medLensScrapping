@@ -15,7 +15,15 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
 
     BASE_URL = "https://www.1mg.com"
 
-    PRODUCT_SELECTOR = '[class*="VerticalProductTile__container"]'
+    PRODUCT_SELECTOR = (
+        '[class*="VerticalProductTile-module__container"], '
+        '[class*="VerticalProductTile-module__styledContainer"], '
+        '[class*="VerticalProductTile__container"]'
+    )
+    HEADER_SELECTOR = (
+        '[class*="VerticalProductTile-module__header"], '
+        '[class*="VerticalProductTile__header"]'
+    )
 
     @property
     def platform_name(self) -> str:
@@ -71,16 +79,106 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
             logger.debug(f"[{self.platform_name}] image read failed: {e}")
             return ""
 
+    @staticmethod
+    def _parse_api_price(val) -> float:
+        if val is None:
+            return 0.0
+        if isinstance(val, (int, float)):
+            return float(val) if val > 0 else 0.0
+        cleaned = re.sub(r"[^\d.]", "", str(val).replace(",", ""))
+        try:
+            num = float(cleaned)
+            return num if num > 0 else 0.0
+        except ValueError:
+            return 0.0
+
+    def parse_search_api_payload(self, payload: dict) -> List[Dict]:
+        """Parse 1mg /api/v4/search/all JSON payload into standardized results."""
+        if not isinstance(payload, dict):
+            return []
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        raw_items = data.get("search_results") or []
+        results: List[Dict] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "allopathy":
+                continue
+            name = (item.get("name") or "").strip()
+            if not name:
+                continue
+            raw_url = (item.get("url") or item.get("slug") or "").strip()
+            if not raw_url:
+                continue
+            link = raw_url if raw_url.startswith("http") else f"{self.BASE_URL}{raw_url if raw_url.startswith('/') else '/' + raw_url}"
+
+            prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
+            mrp = self._parse_api_price(prices.get("mrp") if prices else item.get("mrp"))
+            sale_price = self._parse_api_price(
+                prices.get("discounted_price") if prices else item.get("discounted_price")
+            )
+            if sale_price <= 0 and mrp > 0:
+                sale_price = mrp
+            if mrp <= 0 and sale_price > 0:
+                mrp = sale_price
+            if sale_price <= 0:
+                continue
+
+            if "available" in item and item["available"] is not None:
+                in_stock = bool(item["available"])
+            else:
+                na_tag = item.get("not_available_tag") or {}
+                in_stock = not bool(isinstance(na_tag, dict) and na_tag.get("text"))
+
+            pack_size = (item.get("label") or "").strip()
+            manufacturer = (item.get("manufacturer_name") or "").strip()
+            image_url = (item.get("image") or "").strip()
+
+            results.append(self._standardize_result(
+                name=name,
+                url=link,
+                mrp=mrp,
+                sale_price=sale_price,
+                pack_size=pack_size,
+                manufacturer=manufacturer,
+                in_stock=in_stock,
+                image_url=image_url,
+            ))
+        return results
+
     async def _search_once(self, query: str) -> List[Dict]:
         url = f"{self.BASE_URL}/search/all?name={query.replace(' ', '+')}"
 
         page = await self.get_page()
+        api_payloads: List[dict] = []
+
+        async def _capture_search_api(response):
+            try:
+                if "/api/v4/search/all" in response.url and response.status == 200:
+                    data = await response.json()
+                    if isinstance(data, dict):
+                        api_payloads.append(data)
+            except Exception:
+                pass
+
         try:
+            page.on("response", _capture_search_api)
             logger.info(f"[{self.platform_name}] Navigating to {url}")
             # Wait for the actual product tiles instead of a blind sleep.
-            await self.goto_and_wait(page, url, wait_selector=self.PRODUCT_SELECTOR)
+            await self.goto_and_wait(
+                page, url,
+                wait_selector=self.PRODUCT_SELECTOR,
+                response_substr="/api/v4/search/all",
+            )
 
-            # Use the proven GitHub selectors
+            # Prefer the structured /api/v4/search/all XHR response when captured.
+            for payload in api_payloads:
+                api_results = self.parse_search_api_payload(payload)
+                if api_results:
+                    logger.info(f"[{self.platform_name}] Parsed {len(api_results)} results from search API.")
+                    return api_results
+
+            # Fallback to DOM tiles (supports dweb/2.0.3 CSS modules and legacy classes)
             cards = await page.locator(self.PRODUCT_SELECTOR).all()
             logger.info(f"[{self.platform_name}] Found {len(cards)} product tiles.")
 
@@ -88,7 +186,7 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
             for card in cards:
                 try:
                     # --- Name ---
-                    name_el = card.locator('[class*="VerticalProductTile__header"]').first
+                    name_el = card.locator(self.HEADER_SELECTOR).first
                     name = ""
                     if await name_el.count() > 0:
                         name = (await name_el.inner_text()).strip()
@@ -96,13 +194,18 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
                         continue
 
                     # --- URL ---
-                    header_el = card.locator('[class*="VerticalProductTile__header"]').first
                     link = ""
-                    if await header_el.count() > 0:
-                        parent_a = header_el.locator("xpath=ancestor::a").first
-                        if await parent_a.count() > 0:
-                            href = await parent_a.get_attribute("href")
-                            link = f"{self.BASE_URL}{href}" if href else ""
+                    parent_a = name_el.locator("xpath=ancestor::a").first
+                    if await parent_a.count() > 0:
+                        href = await parent_a.get_attribute("href")
+                        if href:
+                            link = href if href.startswith("http") else f"{self.BASE_URL}{href}"
+                    if not link:
+                        inner_a = card.locator("a[href]").first
+                        if await inner_a.count() > 0:
+                            href = await inner_a.get_attribute("href")
+                            if href:
+                                link = href if href.startswith("http") else f"{self.BASE_URL}{href}"
                     if not link:
                         continue
 
@@ -143,15 +246,15 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
                     card_text = await card.inner_text()
                     pack_size = ""
                     pack_match = re.search(
-                        r'strip of (\d+ \w+)|bottle of (\d+ \w+)|(\d+ \w+) in (?:strip|tablet|capsule)',
+                        r'(?:strip|bottle|pack|box|tube|jar|vial|sachet|blister)\s+of\s+\d+(?:\.\d+)?\s*\w+|(\d+(?:\.\d+)?\s*(?:tablets?|capsules?|caps?|tabs?|ml|gm|g|sachets?|units?))(?:\s+in\s+(?:strip|bottle|pack))?',
                         card_text, re.IGNORECASE
                     )
                     if pack_match:
-                        pack_size = pack_match.group()
+                        pack_size = pack_match.group().strip()
                     else:
-                        pack_match2 = re.search(r'of (\d+\s*\w+)', card_text, re.IGNORECASE)
+                        pack_match2 = re.search(r'of \d+\s*\w+', card_text, re.IGNORECASE)
                         if pack_match2:
-                            pack_size = pack_match2.group()
+                            pack_size = pack_match2.group().strip()
 
                     standardized_results.append(self._standardize_result(
                         name=name,
@@ -173,6 +276,10 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
             return standardized_results
 
         finally:
+            try:
+                page.remove_listener("response", _capture_search_api)
+            except Exception:
+                pass
             await page.close()
 
 

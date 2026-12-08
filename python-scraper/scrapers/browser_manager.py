@@ -24,16 +24,22 @@ logger = logging.getLogger(__name__)
 _playwright: Optional[Playwright] = None
 _browser: Optional[Browser] = None
 _lock: Optional[asyncio.Lock] = None
+_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
 def _get_lock() -> asyncio.Lock:
-    """Lazily create the asyncio.Lock inside the running event loop.
-    Creating it at module-import time (outside any loop) causes
-    'Future attached to a different loop' when asyncio.run() spins up
-    a new loop in a background thread (APScheduler / gunicorn)."""
-    global _lock
-    if _lock is None:
+    """Lazily create the asyncio.Lock bound to the currently running event loop.
+    Re-binds automatically if a new asyncio.run() loop is started after an
+    earlier loop closed, avoiding 'bound to a different event loop' errors."""
+    global _lock, _lock_loop, _playwright, _browser
+    loop = asyncio.get_running_loop()
+    if _lock is None or _lock_loop is not loop:
+        if _lock_loop is not None and _lock_loop is not loop:
+            # Stale handles from an earlier loop cannot be awaited on the new loop.
+            _browser = None
+            _playwright = None
         _lock = asyncio.Lock()
+        _lock_loop = loop
     return _lock
 
 _LAUNCH_ARGS = [
@@ -83,15 +89,20 @@ async def get_browser() -> Browser:
 
 async def shutdown():
     """Close the shared browser and stop Playwright. Call once, inside a live loop."""
-    global _playwright, _browser
-    async with _get_lock():
-        await _discard_browser_locked()
-        if _playwright is not None:
-            try:
-                await _playwright.stop()
-            except Exception as e:
-                logger.debug(f"playwright stop ignored: {e}")
-        _playwright = None
+    global _playwright, _browser, _lock, _lock_loop
+    lock = _get_lock()
+    try:
+        async with lock:
+            await _discard_browser_locked()
+            if _playwright is not None:
+                try:
+                    await _playwright.stop()
+                except Exception as e:
+                    logger.debug(f"playwright stop ignored: {e}")
+            _playwright = None
+    finally:
+        _lock = None
+        _lock_loop = None
 
 
 def _is_alive(browser: Optional[Browser]) -> bool:

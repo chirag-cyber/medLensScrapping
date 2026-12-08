@@ -34,6 +34,98 @@ class NetmedsSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
     async def search_async(self, query: str) -> List[Dict]:
         return await self.retry_search(lambda: self._search_once(query))
 
+    @staticmethod
+    def _extract_number(text: str) -> float:
+        if not text:
+            return 0.0
+        m = re.search(r'([\d,]+(?:\.\d+)?)', text)
+        if not m:
+            return 0.0
+        try:
+            val = float(m.group(1).replace(',', ''))
+            return val if val > 0 else 0.0
+        except ValueError:
+            return 0.0
+
+    @staticmethod
+    def _extract_pack_from_text(text: str) -> str:
+        if not text:
+            return ""
+        m = re.search(
+            r'(?:strip|bottle|pack|box|tube|jar|vial|sachet|blister)\s+of\s+\d+(?:\.\d+)?\s*\w+'
+            r'|\b\d+(?:\.\d+)?\s*(?:tablets?|capsules?|caps?|tabs?|ml|gm|g|sachets?|vials?|units?)\b',
+            text, re.IGNORECASE,
+        )
+        return m.group(0).strip() if m else ""
+
+    def _parse_direct_pdp_soup(self, soup, direct_url: str):
+        """Parse a Netmeds PDP BeautifulSoup object into a standardized result."""
+        name_tag = soup.select_one('h1.black-txt') or soup.find('h1')
+        price_tag = (
+            soup.select_one('span.final-price, .final-price, .priceDisplay, [class*="final-price"]')
+            or soup.find("span", {"class": "final-price"})
+        )
+        if not name_tag or not price_tag:
+            return None
+
+        name = name_tag.get_text(strip=True)
+        sale_price = self._extract_number(price_tag.get_text(" ", strip=True))
+        if not name or sale_price <= 0:
+            return None
+
+        mrp = 0.0
+        mrp_tag = soup.select_one(
+            '.price-box span.price, .price-box del, .price-box s, '
+            '.mrp, [class*="mrp"], [class*="Mrp"], span.price strike'
+        )
+        if mrp_tag:
+            mrp = self._extract_number(mrp_tag.get_text(" ", strip=True))
+        if mrp <= 0:
+            price_box = soup.select_one('.price-box, [class*="priceBox"], [class*="price-container"]')
+            box_text = price_box.get_text(" ", strip=True) if price_box else ""
+            m_mrp = re.search(
+                r'M\.?R\.?P\.?\s*:?\s*(?:Rs\.?|₹)?\s*([\d,]+(?:\.\d+)?)',
+                box_text, re.IGNORECASE,
+            )
+            if m_mrp:
+                mrp = self._extract_number(m_mrp.group(1))
+        if mrp < sale_price:
+            mrp = sale_price
+
+        pack_size = ""
+        pack_tag = soup.select_one(
+            '.drug-varient, .drug-varients, .pack-size, '
+            '[class*="packSize"], [class*="pack-size"], [class*="variant"]'
+        )
+        if pack_tag:
+            pack_size = pack_tag.get_text(" ", strip=True)
+        if not pack_size:
+            header_ctx = soup.select_one('.product-detail, .essentials, main')
+            ctx_text = header_ctx.get_text(" ", strip=True) if header_ctx else name
+            pack_size = self._extract_pack_from_text(ctx_text) or self._extract_pack_from_text(name)
+
+        manufacturer = ""
+        mfg_tag = soup.select_one('.drug-manu, .manufacturer-title, [class*="manufacturer"]')
+        if mfg_tag:
+            manufacturer = re.sub(r'^(?:By|Mkt\s*:?)\s*', '', mfg_tag.get_text(" ", strip=True), flags=re.IGNORECASE).strip()
+
+        og = soup.select_one('meta[property="og:image"], meta[name="og:image"]')
+        image_url = clean_image_url(og.get('content') if og else '', self.BASE_URL)
+        if not image_url:
+            gallery = soup.select_one('.product-img, .pdp-img, [class*="productImage"]')
+            image_url = img_src_from_soup(gallery or soup, self.BASE_URL)
+
+        return self._standardize_result(
+            name=name,
+            url=direct_url,
+            mrp=mrp,
+            sale_price=sale_price,
+            pack_size=pack_size,
+            manufacturer=manufacturer,
+            in_stock=text_in_stock(soup.get_text(" ", strip=True)),
+            image_url=image_url,
+        )
+
     async def _search_once(self, query: str) -> List[Dict]:
         # Correct Netmeds search URL discovered via browser subagent
         url = f"{self.BASE_URL}/products?q={query.replace(' ', '%20')}"
@@ -65,36 +157,12 @@ class NetmedsSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
                 direct_html = await page.content()
                 from bs4 import BeautifulSoup
                 soup = BeautifulSoup(direct_html, 'lxml')
-                
-                name_tag = soup.select_one('h1.black-txt') or soup.find('h1')
-                price_tag = soup.find("span", {"class": "final-price"})
-                if name_tag and price_tag:
-                    name = name_tag.get_text(strip=True)
-                    price_str = price_tag.get_text(strip=True).replace('M.R.P.: Rs.', '').replace('Rs.', '').replace(',', '').strip()
-                    try:
-                        price = float(price_str)
-                        # PDP hero image. Prefer the schema.org/og image the PDP
-                        # declares, since the first <img> on a product page is
-                        # often a header/logo rather than the pack shot.
-                        og = soup.select_one(
-                            'meta[property="og:image"], meta[name="og:image"]')
-                        image_url = clean_image_url(
-                            og.get('content') if og else '', self.BASE_URL)
-                        if not image_url:
-                            gallery = soup.select_one(
-                                '.product-img, .pdp-img, [class*="productImage"]')
-                            image_url = img_src_from_soup(
-                                gallery or soup, self.BASE_URL)
-
-                        results.append(self._standardize_result(
-                            name=name, url=direct_url, mrp=price, sale_price=price,
-                            pack_size="", manufacturer="",
-                            # PDP fallback: the page body carries an OOS banner
-                            # ("Out of Stock"/"Notify Me") when unavailable.
-                            in_stock=text_in_stock(soup.get_text(" ", strip=True)),
-                            image_url=image_url
-                        ))
-                    except: pass
+                try:
+                    pdp_item = self._parse_direct_pdp_soup(soup, direct_url)
+                    if pdp_item:
+                        results.append(pdp_item)
+                except Exception:
+                    pass
 
             return results
         finally:

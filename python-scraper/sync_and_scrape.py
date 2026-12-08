@@ -7,14 +7,13 @@ import logging
 import argparse
 from datetime import datetime
 import re
+from typing import Optional
 from pymongo import MongoClient
 from bson.objectid import ObjectId
 from dotenv import load_dotenv
 
 from search_engine import UnifiedSearchEngine, pick_best_per_platform
-from detail_scraper import ClinicalDetailScraper
 from medicine_identity import parse_identity, is_same_medicine, brand_prefix, _salt_is_molecular
-from scrapers.pdp_fetch import PdpFetcher
 
 # Define state file path
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".sync-state-python.json")
@@ -55,6 +54,9 @@ class ScrapeAndSync:
         # delete-and-rewrite the live `prices` grid does each sync.
         self.history_col = self.db.get_collection("price_history")
         
+        from detail_scraper import ClinicalDetailScraper
+        from scrapers.pdp_fetch import PdpFetcher
+
         self.engine = UnifiedSearchEngine(delay=1.0)
         self.clinical_fetcher = ClinicalDetailScraper(delay=0.5)
         # Direct product-page fetcher — used ONLY to fill a platform that search
@@ -131,19 +133,17 @@ class ScrapeAndSync:
         words = [w.strip().lower() for w in clean.split(',') if len(w.strip()) > 3]
         return " ".join(sorted(words))
 
-    def _sanitize_prices(self, matches: list) -> list:
+    @staticmethod
+    def _sanitize_prices(matches: list) -> list:
         """Validate/normalize scraped prices before they are written to the DB.
 
         Guards the failure modes that visibly corrupt the frontend price grid:
           * sale_price <= 0   -> drop the row (a zero price is not a real offer).
           * mrp < sale_price  -> lift mrp up to sale_price (kills fake/negative
                                  discounts; also fills an absent/zero mrp).
-          * one order-of-magnitude-inflated price (e.g. a parser regression that
-            renders 100x the real value) -> drop it as a peer outlier.
-
-        The peer-outlier guard uses a HIGH multiplier (25x) and needs >=3 peers,
-        so ordinary pack-size spread (a 200ml bottle vs a strip of 10) is never
-        dropped — only genuine order-of-magnitude parse errors are.
+          * peer outliers     -> drop high (> 25x median) and low unit-vs-strip /
+                                 promo (< median / 5) parse errors when >=3 peers
+                                 have valid prices.
         Discount is recomputed here so it is always internally consistent.
         """
         clean = []
@@ -170,19 +170,24 @@ class ScrapeAndSync:
             clean.append(m)
 
         # Peer-outlier guard: only meaningful once several platforms priced the
-        # same medicine (a stable median). Catches an order-of-magnitude mis-parse
-        # on a single platform without touching legitimate pack-size variance.
+        # same medicine (a stable median). Catches both high order-of-magnitude
+        # mis-parses (> 25x median) and low unit-vs-strip / cashback mis-parses
+        # (< median / 5), without touching legitimate pack-size variance.
         if len(clean) >= 3:
             sales = sorted(x['sale_price'] for x in clean)
             median = sales[len(sales) // 2]
             if median > 0:
                 kept = []
                 for m in clean:
-                    if m['sale_price'] > median * 25:
+                    sp = m['sale_price']
+                    if sp > median * 25:
                         logger.warning(
-                            f"[{m['platform']}] Dropping absurd price "
-                            f"{m['sale_price']} (peer median {median}) for "
-                            f"{m['name']!r}.")
+                            f"[{m['platform']}] Dropping high outlier price "
+                            f"{sp} (peer median {median}) for {m['name']!r}.")
+                    elif sp < median / 5:
+                        logger.warning(
+                            f"[{m['platform']}] Dropping low unit/promo outlier price "
+                            f"{sp} (peer median {median}) for {m['name']!r}.")
                     else:
                         kept.append(m)
                 clean = kept
@@ -210,13 +215,15 @@ class ScrapeAndSync:
         """Filter matches by checking brand name similarity OR salt composition match."""
         valid_matches = []
         normalized_ground_truth = self._normalize_salt(ground_truth_salt)
-        
         query_words = set(self._normalize_salt(query).split())
-        
+
+        dead_fn = getattr(getattr(self, "engine", None), "dead_platforms", None)
+        onemg_unavailable = "1mg" in dead_fn() if callable(dead_fn) else False
+
         for match in best_matches:
             platform = match['platform']
             price_name = match['name'].lower()
-            
+
             # Fast-path: If the candidate's name heavily overlaps with our original query,
             # we assume it's a direct brand match and bypass the expensive 1mg salt lookup.
             cand_words = set(self._normalize_salt(price_name).split())
@@ -226,46 +233,75 @@ class ScrapeAndSync:
                     logger.info(f"[{platform}] Brand match bypass: '{price_name}' closely matches query '{query}'.")
                     valid_matches.append(match)
                     continue
-            
+
             # If the candidate IS the 1mg result we just used for ground truth (only applies to new medicines)
             if is_new and platform == '1mg':
                 valid_matches.append(match)
                 continue
-                
+
             if not ground_truth_salt:
                 logger.warning(f"[{platform}] No ground truth salt available. Accepting '{price_name}' blindly.")
                 valid_matches.append(match)
                 continue
-                
-            logger.info(f"[{platform}] Validating generic substitution: '{price_name}'...")
-            
-            # Fetch candidates from 1mg to find its salt
-            results_1mg = await self.engine.search_1mg_async(price_name)
-            if not results_1mg:
-                logger.warning(f"  -> INVALID: Could not fetch salt for {price_name} on 1mg.")
+
+            # Inline composition check (e.g. Truemeds / PlatinumRx include composition on search results)
+            inline_comp = (match.get('composition') or '').strip()
+            if inline_comp:
+                normalized_inline = self._normalize_salt(inline_comp)
+                if normalized_inline and _salt_is_molecular(normalized_inline):
+                    if self._is_salt_match(normalized_inline, normalized_ground_truth):
+                        logger.info(f"[{platform}] Inline composition match for '{price_name}'.")
+                        valid_matches.append(match)
+                    else:
+                        logger.warning(
+                            f"  -> INVALID: Inline salt mismatch for [{platform}] '{price_name}' "
+                            f"(Truth: {normalized_ground_truth} | Got: {normalized_inline})"
+                        )
+                    continue
+
+            if onemg_unavailable:
+                logger.warning(
+                    f"[{platform}] 1mg unavailable for salt verification — accepting '{price_name}' on relevance."
+                )
+                valid_matches.append(match)
                 continue
-                
+
+            logger.info(f"[{platform}] Validating generic substitution: '{price_name}'...")
+
+            # Fetch candidates from 1mg to find its salt
+            results_1mg = []
+            try:
+                results_1mg = await self.engine.search_1mg_async(price_name)
+            except Exception as e:
+                logger.warning(f"[{platform}] 1mg lookup error for '{price_name}': {e} — falling back to relevance.")
+                onemg_unavailable = True
+
+            if not results_1mg:
+                # Empty 1mg search results can mean 1mg is blocked/down or lacks this
+                # brand. Since the candidate already cleared pick_best_per_platform,
+                # accept on relevance rather than wiping valid matches from healthy
+                # platforms (PharmEasy, Truemeds, Apollo, Netmeds, MedPlus, etc.).
+                logger.warning(
+                    f"[{platform}] 1mg returned no results for '{price_name}' — accepting on relevance (no salt mismatch evidence)."
+                )
+                valid_matches.append(match)
+                continue
+
             # Pick the 1mg result that best matches the candidate's title
             best_1mg_result = results_1mg[0]
             from search_engine import compute_relevance_score
             best_score = 0
             for r in results_1mg:
-                score = compute_relevance_score(price_name, r['name'].lower())
+                score = compute_relevance_score(price_name, r['name'].lower(), r.get('pack_size', '') or '')
                 if score > best_score:
                     best_score = score
                     best_1mg_result = r
-                    
+
             candidate_1mg_url = best_1mg_result['url']
             candidate_clinical = await self.clinical_fetcher.fetch_clinical_data_async(onemg_url=candidate_1mg_url)
             candidate_salt = candidate_clinical.get('composition', '')
             normalized_candidate = self._normalize_salt(candidate_salt)
 
-            # Distinguish a FAILED lookup (empty candidate salt) from a real
-            # MISMATCH (non-empty but different). An empty salt means the 1mg
-            # composition fetch came back blank — a data gap, not evidence of
-            # the wrong drug. Since this match already cleared relevance scoring
-            # and is the best result for its platform, accept it rather than
-            # silently dropping valid coverage (e.g. apollo's real Dolo-650).
             if not normalized_candidate:
                 logger.warning(f"[{platform}] Salt lookup returned empty for '{price_name}' - accepting on relevance (lookup gap, not a mismatch).")
                 valid_matches.append(match)
@@ -273,7 +309,7 @@ class ScrapeAndSync:
                 valid_matches.append(match)
             else:
                 logger.warning(f"  -> INVALID: Salt mismatch (Truth: {normalized_ground_truth} | Got: {normalized_candidate})")
-                
+
         return valid_matches
 
     def reset_state(self):
@@ -682,19 +718,24 @@ class ScrapeAndSync:
                 update_fields = {
                     "updated_at": datetime.utcnow()
                 }
-                for key in ['salt', 'manufacturer', 'description', 'uses', 'side_effects',
+                raw_salt = clinical_info.get('salt') or clinical_info.get('composition')
+                if raw_salt:
+                    norm_salt = self._normalize_salt(raw_salt)
+                    if norm_salt and _salt_is_molecular(norm_salt):
+                        update_fields['salt'] = raw_salt
+                        update_fields['normalized_salt'] = norm_salt
+                        update_fields['primary_salt_key'] = raw_salt.lower().replace(' ', '_')
+                    else:
+                        logger.warning(
+                            f"Skipping prose salt on clinical update: "
+                            f"{str(raw_salt)[:60]!r}")
+
+                for key in ['manufacturer', 'description', 'uses', 'side_effects',
                             'how_it_works', 'how_to_use', 'missed_dose', 'quick_tips',
                             'safety_advice', 'fact_box', 'prescription_status',
                             'administration_route', 'dosage_form',
                             'substitutes', 'drug_interactions', 'storage']:
                     if not clinical_info.get(key):
-                        continue
-                    # Never let a prose composition overwrite a clean stored salt.
-                    if key == 'salt' and not _salt_is_molecular(
-                            self._normalize_salt(clinical_info[key])):
-                        logger.warning(
-                            f"Skipping prose salt on clinical update: "
-                            f"{str(clinical_info[key])[:60]!r}")
                         continue
                     update_fields[key] = clinical_info[key]
                 
@@ -767,7 +808,13 @@ class ScrapeAndSync:
         if run_id and med_id:
             from db_queue import finalize_sync_atomic
             duration_ms = int((time.time() - t0) * 1000)
-            committed, reason = finalize_sync_atomic(self.client, self.db, med_id, run_id, price_entries, history_rows, duration_ms)
+            dead_fn = getattr(getattr(self, "engine", None), "dead_platforms", None)
+            dead_platforms = dead_fn() if callable(dead_fn) else set()
+            committed, reason = finalize_sync_atomic(
+                self.client, self.db, med_id, run_id,
+                price_entries, history_rows, duration_ms,
+                dead_platforms=dead_platforms,
+            )
             if not committed:
                 logger.warning(f"Atomic finalize failed for '{query}': {reason}")
                 return False
@@ -837,6 +884,77 @@ class ScrapeAndSync:
                 f"Transactional price write unavailable ({e}); "
                 f"falling back to non-transactional bulk write.")
             _ops(session=None)
+
+    async def scrape_new_async(self, query: str, seed_urls=None) -> bool:
+        """Async variant of scrape_new for callers that own the event loop / browser lifecycle."""
+        return bool(await self._process_medicine(
+            query, existing_med_id=None, force_clinical=True,
+            seed_urls=seed_urls))
+
+    async def scrape_new_batch_async(self, queries, seed_urls_map=None) -> dict:
+        """
+        Scrape a batch of new medicine queries in a single event loop & browser session,
+        shutting down Playwright once at the end and recording source health telemetry.
+        """
+        seed_urls_map = seed_urls_map or {}
+        results = {}
+        try:
+            for query in queries:
+                try:
+                    ok = await self.scrape_new_async(query, seed_urls=seed_urls_map.get(query))
+                    results[query] = bool(ok)
+                except Exception as e:
+                    logger.exception(f"Discovery failed for '{query}': {e}")
+                    results[query] = False
+                await asyncio.sleep(0.5)
+        finally:
+            if hasattr(self, "engine"):
+                self.last_drift_alarms = self.engine.drift_alarm()
+                self.record_source_health()
+                try:
+                    await self.engine.shutdown_async()
+                except Exception as e:
+                    logger.warning(f"Browser shutdown error (ignoring): {e}")
+        return results
+
+    def scrape_new_batch(self, queries, seed_urls_map=None) -> dict:
+        """Synchronous wrapper for scrape_new_batch_async."""
+        return asyncio.run(self.scrape_new_batch_async(queries, seed_urls_map=seed_urls_map))
+
+    def record_source_health(self, run_id: Optional[str] = None):
+        """Persist per-platform run yield & dead/drift status into scraper_source_health."""
+        engine = getattr(self, "engine", None)
+        db = getattr(self, "db", None)
+        if engine is None or db is None:
+            return
+        stats = getattr(engine, "_platform_stats", None) or {}
+        if not stats:
+            return
+        dead = engine.dead_platforms() if hasattr(engine, "dead_platforms") else set()
+        now = datetime.utcnow()
+        try:
+            col = db.get_collection("scraper_source_health")
+            for platform, stat in stats.items():
+                searched = stat.get("searched", 0)
+                found = stat.get("found", 0)
+                errors = stat.get("errors", 0)
+                is_dead = platform.lower() in dead
+                col.update_one(
+                    {"platform": platform.lower()},
+                    {"$set": {
+                        "platform": platform.lower(),
+                        "last_run_id": run_id,
+                        "searched": searched,
+                        "found": found,
+                        "errors": errors,
+                        "yield_rate": round(found / searched, 4) if searched else 0.0,
+                        "status": "DEAD" if is_dead else "HEALTHY",
+                        "updated_at": now,
+                    }},
+                    upsert=True,
+                )
+        except Exception as e:
+            logger.debug(f"Could not write scraper_source_health: {e}")
 
     def scrape_new(self, query: str, seed_urls=None):
         """Scrape a single new medicine.
@@ -974,7 +1092,7 @@ class ScrapeAndSync:
                 # Escalate a whole-run zero-yield platform to a loud alarm so a
                 # broken scraper cannot hide behind the others still working.
                 self.last_drift_alarms = self.engine.drift_alarm()
-                for name, severity, msg in self.last_drift_alarms:
+                for _name, severity, msg in self.last_drift_alarms:
                     if severity == "DEAD":
                         logger.error("🚨 SELECTOR DRIFT: %s", msg)
                     else:
@@ -1038,6 +1156,7 @@ class ScrapeAndSync:
                     await asyncio.sleep(1)
             finally:
                 self.last_drift_alarms = self.engine.drift_alarm()
+                self.record_source_health(run_id=run_id)
                 try:
                     await self.engine.shutdown_async()
                 except Exception as e:

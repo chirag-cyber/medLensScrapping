@@ -8,15 +8,70 @@ Enforces:
 - Atomic claim ownership with heartbeat-based stale recovery.
 """
 
-import os
-import sys
-import uuid
 import logging
 from datetime import datetime, timedelta
+from bson import ObjectId
 from pymongo import ReturnDocument, WriteConcern
 from pymongo.errors import OperationFailure
 
 logger = logging.getLogger(__name__)
+
+MAX_DISCOVERY_ATTEMPTS = 5
+
+
+def is_valid_discovery_query(raw_query: str) -> bool:
+    """Reject empty, short, non-alphabetic, or excessively long garbage queries."""
+    q = (raw_query or "").strip()
+    if len(q) < 3 or len(q) > 80:
+        return False
+    if len(q.split()) > 6:
+        return False
+    alpha_count = sum(1 for ch in q if ch.isascii() and ch.isalpha())
+    return alpha_count >= 3
+
+
+def mark_discovery_failure(
+    db,
+    miss_id,
+    error_reason: str,
+    *,
+    max_attempts: int = MAX_DISCOVERY_ATTEMPTS,
+    terminal_status: str = "EXHAUSTED",
+) -> str:
+    """Record a failed discovery attempt, exhausting the miss after max_attempts."""
+    now = datetime.utcnow()
+    doc = db.search_misses.find_one({"_id": miss_id}, {"discovery_attempts": 1})
+    attempts = int((doc or {}).get("discovery_attempts") or 0) + 1
+    if attempts >= max_attempts:
+        new_status = terminal_status
+        updates = {
+            "status": new_status,
+            "last_discovery_attempt_at": now,
+            "last_discovery_error": str(error_reason)[:500],
+        }
+        db.search_misses.update_one(
+            {"_id": miss_id},
+            {
+                "$set": updates,
+                "$unset": {"next_discovery_at": ""},
+                "$inc": {"discovery_attempts": 1},
+            },
+        )
+        return new_status
+
+    db.search_misses.update_one(
+        {"_id": miss_id},
+        {
+            "$set": {
+                "status": "PENDING_DISCOVERY",
+                "last_discovery_attempt_at": now,
+                "next_discovery_at": now + timedelta(hours=24),
+                "last_discovery_error": str(error_reason)[:500],
+            },
+            "$inc": {"discovery_attempts": 1},
+        },
+    )
+    return "PENDING_DISCOVERY"
 
 
 def is_storage_quota_error(error: Exception) -> bool:
@@ -198,27 +253,50 @@ def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout
     
     hot_demand = list(db.demand_daily_buckets.aggregate(pipeline))
     excluded = set(exclude_ids or [])
-    candidate_ids = [item["_id"] for item in hot_demand if item["_id"] not in excluded]
+    excluded_strs = {str(x) for x in excluded}
+
+    lookup_ids = []
+    seen_lookup = set()
+    for item in hot_demand:
+        raw_id = item["_id"]
+        if raw_id in excluded or str(raw_id) in excluded_strs:
+            continue
+        if isinstance(raw_id, ObjectId):
+            candidates = (raw_id, str(raw_id))
+        else:
+            raw_str = str(raw_id)
+            candidates = (ObjectId(raw_str), raw_str) if ObjectId.is_valid(raw_str) else (raw_str,)
+        for cand in candidates:
+            if cand not in seen_lookup:
+                seen_lookup.add(cand)
+                lookup_ids.append(cand)
+
     # One read for the whole candidate set, rather than up to 500 round trips
     # every time the lazy runner claims its next medicine.
     states = {doc["_id"]: doc for doc in db.medicine_sync_state.find({
-        "_id": {"$in": candidate_ids}, **_eligible_states(now, refresh_hours=4),
-    })} if candidate_ids else {}
+        "_id": {"$in": lookup_ids}, **_eligible_states(now, refresh_hours=4),
+    })} if lookup_ids else {}
+    states_by_str = {str(k): v for k, v in states.items()}
     candidate_scores = []
-    
+    seen_state_ids = set()
+
     for item in hot_demand:
-        med_id = item["_id"]
-        if med_id in excluded:
+        raw_id = item["_id"]
+        if raw_id in excluded or str(raw_id) in excluded_strs:
             continue
+        state = states.get(raw_id) or states_by_str.get(str(raw_id))
+        if not state:
+            continue
+        med_id = state["_id"]
+        if med_id in seen_state_ids or med_id in excluded or str(med_id) in excluded_strs:
+            continue
+        seen_state_ids.add(med_id)
         d7 = item.get("demand_7d", 0)
         dp = item.get("demand_prior_7d", 0)
-        
-        state = states.get(med_id)
-        if state:
-            last_sync = state.get("last_synced_at")
-            staleness_h = (now - last_sync).total_seconds() / 3600.0 if last_sync else 168.0
-            score = compute_hot_priority_score(d7, dp, staleness_h)
-            candidate_scores.append((score, med_id))
+        last_sync = state.get("last_synced_at")
+        staleness_h = (now - last_sync).total_seconds() / 3600.0 if last_sync else 168.0
+        score = compute_hot_priority_score(d7, dp, staleness_h)
+        candidate_scores.append((score, med_id))
             
     candidate_scores.sort(key=lambda x: x[0], reverse=True)
     claimed = []
@@ -252,7 +330,16 @@ def update_heartbeat(db, med_id, run_id: str):
     )
 
 
-def finalize_sync_atomic(client, db, med_id, run_id: str, price_entries: list, history_rows: list, duration_ms: int) -> tuple[bool, str]:
+def finalize_sync_atomic(
+    client,
+    db,
+    med_id,
+    run_id: str,
+    price_entries: list,
+    history_rows: list,
+    duration_ms: int,
+    dead_platforms=None,
+) -> tuple[bool, str]:
     """
     Atomically verifies sync_run_id ownership and commits prices inside an ACID transaction.
     Enforces:
@@ -299,7 +386,10 @@ def finalize_sync_atomic(client, db, med_id, run_id: str, price_entries: list, h
                     return False, "OWNERSHIP_LOST_ABORTED"
                 
                 # 2. Write prices with Rule 3 (Observation Monotonicity)
-                _write_prices_internal(db, med_id, run_id, price_entries, history_rows, now, session=session)
+                _write_prices_internal(
+                    db, med_id, run_id, price_entries, history_rows, now,
+                    session=session, dead_platforms=dead_platforms,
+                )
                 return True, "COMMITTED_TRANSACTION"
         except Exception as e:
             # The transaction context already aborts when its body raises.
@@ -310,7 +400,16 @@ def finalize_sync_atomic(client, db, med_id, run_id: str, price_entries: list, h
             return False, f"TRANSACTION_FAILED: {str(e)}"
 
 
-def _write_prices_internal(db, med_id, run_id, price_entries, history_rows, now, session=None):
+def _write_prices_internal(
+    db,
+    med_id,
+    run_id,
+    price_entries,
+    history_rows,
+    now,
+    session=None,
+    dead_platforms=None,
+):
     wc = WriteConcern(w="majority")
     for p in price_entries:
         # Rule 3: Observation Monotonicity Check
@@ -331,6 +430,30 @@ def _write_prices_internal(db, med_id, run_id, price_entries, history_rows, now,
             {"$set": p},
             upsert=True,
             session=session
+        )
+    if price_entries:
+        covered = {str(p.get("platform") or "").lower() for p in price_entries if p.get("platform")}
+        excluded = covered | {str(dp or "").lower() for dp in (dead_platforms or ()) if dp}
+        med_match = {"$in": [med_id, str(med_id)]} if isinstance(med_id, ObjectId) else med_id
+        db.prices.with_options(write_concern=wc).update_many(
+            {
+                "medicine_id": med_match,
+                "platform": {"$nin": sorted(excluded)},
+                "$or": [
+                    {"scraped_at": {"$lt": now}},
+                    {"scraped_at": {"$exists": False}},
+                    {"scraped_at": None},
+                ],
+            },
+            {
+                "$set": {
+                    "in_stock": False,
+                    "freshness_state": "stale_or_delisted",
+                    "sync_run_id": run_id,
+                    "updated_at": now,
+                }
+            },
+            session=session,
         )
     if history_rows:
         for h in history_rows:

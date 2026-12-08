@@ -3,109 +3,229 @@ import logging
 import re
 import sys
 import time
-from typing import List, Dict
+from typing import List, Dict, Optional, Set, Tuple
 
 # Set Windows specific loop policy to avoid "I/O operation on closed pipe" errors
 if sys.platform == 'win32':
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-# Import individual scrapers
-from scrapers.pharmeasy import PharmEasyScraper
-from scrapers.amazon_pharmacy import AmazonPharmacyScraper
-from scrapers.onemg_search import OneMgSearchScraper
-from scrapers.apollo import ApolloScraper
-from scrapers.netmeds_search import NetmedsSearchScraper
-from scrapers.truemeds import TruemedsScraper
-from scrapers.platinumrx import PlatinumRxScraper
-from scrapers.medplus import MedplusScraper
-from scrapers import browser_manager
-from scrapers.config import SCRAPER_CONFIG
-
 logger = logging.getLogger(__name__)
 
 
-def compute_relevance_score(query: str, result_name: str) -> float:
+_PACK_COUNT_RE = re.compile(
+    r'(?:strip|pack|box|bottle|tube|jar|vial|sachet|blister)s?\s+of\s+'
+    r'(\d+(?:\.\d+)?)\s*(tablets?|tabs?|capsules?|caps?|ml|l|gm|g|sachets?|vials?|units?)?\b'
+    r'|(\d+)\s*(?:strip|strips)\b'
+    r"|(\d+)'s\b"
+    r'|(\d+)s\b'
+    r'|\b(1)\s+(?:tablet|tab|capsule|cap)\b',
+    re.IGNORECASE,
+)
+
+# When stripping pack descriptors before dosage extraction, keep volume/weight tokens
+# (30gm, 100ml) so queries like "canesten cream 30gm" still match "Tube Of 30Gm Cream".
+_PACK_DOSE_STRIP_RE = re.compile(
+    r'(?:strip|pack|box|bottle|tube|jar|vial|sachet|blister)s?\s+of\s+'
+    r'(\d+(?:\.\d+)?)\s*(?:tablets?|tabs?|capsules?|caps?|sachets?|vials?|units?)\b'
+    r'|(\d+)\s*(?:strip|strips)\b'
+    r"|(\d+)'s\b"
+    r'|(\d+)s\b'
+    r'|\b1\s+(?:tablet|tab|capsule|cap)\b',
+    re.IGNORECASE,
+)
+
+_COMBO_PACK_RE = re.compile(
+    r'\b(?:combo\s+pack|combo\s+of|pack\s+of\s+\d+|buy\s+\d+\s+get)\b',
+    re.IGNORECASE,
+)
+
+_PLURAL_PACK_RE = re.compile(
+    r'(?:\(\s*)?(\d+)\s*(tablets|tabs|capsules|caps|sachets|vials|units)\b(?:\s*\))?',
+    re.IGNORECASE,
+)
+
+_PACK_STRIP_TOKEN_RE = re.compile(
+    r'^(?:strip|strips|pack|of|\d+\'?s|\d+\s*(?:sachets|vials|strips))$',
+    re.IGNORECASE,
+)
+
+
+def _extract_pack_spec(text: str, query_dose_vals: Optional[set] = None) -> Optional[Tuple[float, str]]:
     """
-    Score how well a result name matches the search query.
-    Higher score = better match. Returns 0.0 to 1.0.
-    
-    Logic:
-    1. Extract brand name and dosage from query (e.g. "Dolo" + "650")
-    2. Check if brand name is present in result
-    3. Check if dosage matches exactly
-    4. Penalize wrong form (injection vs tablet when tablet expected)
+    Extract canonical (quantity, unit_kind) packaging spec from a product title
+    or pack_size string, e.g. 'Strip of 15 Tablets' -> (15.0, 'count'),
+    '100 ml' -> (100.0, 'volume'). Avoids mistaking singular strength+form
+    titles like 'Dolo 650 Tablet' for a pack of 650.
+    """
+    if not text:
+        return None
+    low = text.lower()
+    m = _PACK_COUNT_RE.search(low)
+    if m:
+        num_str = m.group(1) or m.group(3) or m.group(4) or m.group(5) or m.group(6)
+        unit = (m.group(2) or '').lower()
+        if num_str:
+            qty = float(num_str)
+            if unit in ('ml', 'l'):
+                return (qty * 1000.0 if unit == 'l' else qty, 'volume')
+            if unit in ('gm', 'g'):
+                return (qty, 'weight')
+            return (qty, 'count')
+
+    for pm in _PLURAL_PACK_RE.finditer(low):
+        qty_str = pm.group(1)
+        qty = float(qty_str)
+        # Skip values like "500 Tablets" when 500 is a dosage strength (or > 100 unless parenthesized)
+        if query_dose_vals and qty_str in query_dose_vals:
+            continue
+        in_parens = pm.group(0).startswith('(')
+        if in_parens or qty <= 60:
+            return (qty, 'count')
+
+    m_vol = re.search(r'(\d+(?:\.\d+)?)\s*(ml|l)\b', low)
+    if m_vol:
+        qty = float(m_vol.group(1))
+        unit = m_vol.group(2)
+        return (qty * 1000.0 if unit == 'l' else qty, 'volume')
+    return None
+
+
+def compute_relevance_score(query: str, result_name: str, result_pack_size: str = "") -> float:
+    """
+    Score how well a result matches the search query. Returns 0.0 to 1.0.
+
+    Considers:
+    1. Brand words (first word required; secondary words rewarded/penalized)
+    2. All dosages in the query (exact match on every strength, with unit check)
+    3. Form match / wrong-form penalties (injection, syrup, etc.)
+    4. Pack size & unit compatibility (tablets/capsules/ml, unit-vs-strip tie-break)
     """
     query_lower = query.lower().strip()
     name_lower = result_name.lower().strip()
-    
+    pack_lower = (result_pack_size or "").lower().strip()
+    combined_result = f"{name_lower} {pack_lower}".strip()
+
     score = 0.0
-    
-    # --- Step 1: Extract components from query ---
-    # Split query into words
-    query_words = query_lower.split()
-    
-    # Extract dosage pattern (e.g. "650", "500mg", "2.5mg")
+
+    # --- Step 1: Extract components from query & result ---
+    # Strip explicit count-pack phrases before extracting strengths so e.g.
+    # "Strip of 10 Tablets" does not pollute dosage tokens with "10", while keeping "30gm"/"100ml".
+    query_for_dose = _PACK_DOSE_STRIP_RE.sub(' ', query_lower)
+    name_for_dose = _PACK_DOSE_STRIP_RE.sub(' ', name_lower)
+
     dosage_pattern = re.compile(r'(\d+\.?\d*)\s*(mg|ml|gm|mcg|g)?', re.IGNORECASE)
-    
-    query_dosages = dosage_pattern.findall(query_lower)
-    result_dosages = dosage_pattern.findall(name_lower)
-    
-    # Extract brand name (non-dosage words)
-    brand_words = [w for w in query_words if not re.match(r'^\d+\.?\d*(mg|ml|gm|mcg|g)?$', w, re.IGNORECASE)]
-    
+    query_dosages = dosage_pattern.findall(query_for_dose)
+    result_dosages = dosage_pattern.findall(name_for_dose)
+
+    # Extract brand name (non-dosage, non-pack-descriptor words; split hyphens like "kep-ls")
+    brand_words = [
+        w for w in re.sub(r'[-/]+', ' ', query_lower).split()
+        if not re.match(r'^\d+\.?\d*(mg|ml|gm|mcg|g)?$', w, re.IGNORECASE)
+        and not _PACK_STRIP_TOKEN_RE.match(w)
+    ]
+
     # --- Step 2: Brand name match ---
-    # The first word is usually the primary brand name and is critical.
     if brand_words:
         first_word = brand_words[0]
-        if first_word not in name_lower:
-            # Massive penalty if the primary brand name is missing entirely
+        first_found = bool(re.search(rf'(?<![a-z0-9]){re.escape(first_word)}(?![a-z0-9])', name_lower))
+        if not first_found:
             score -= 1.0
         else:
             score += 0.5
-            
+
         for word in brand_words[1:]:
-            if word in name_lower:
-                score += 0.2  # Smaller boost for secondary words (plus, oral, orange, etc.)
+            if len(word) <= 2:
+                found_word = bool(re.search(rf'(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])', name_lower))
             else:
-                score -= 0.2  # Penalty for missing word
-    
-    # --- Step 3: Dosage match ---
+                found_word = word in name_lower
+            if found_word:
+                score += 0.2
+            else:
+                score -= 0.2
+
+        # Penalize conflicting single-letter brand variants (e.g. query "minokem n" vs result "minokem-f")
+        first_variant_match = None
+        if len(brand_words) >= 2 and len(brand_words[1]) == 1 and brand_words[1].isalpha():
+            first_variant_match = brand_words[1]
+        if first_variant_match:
+            res_variant = re.search(rf'\b{re.escape(first_word)}[-\s]+([a-z])\b', name_lower)
+            if res_variant and res_variant.group(1) != first_variant_match:
+                score -= 0.45
+
+    # --- Step 3: Multi-dosage match (checks ALL strengths in query) ---
     if query_dosages:
-        query_dose_value = query_dosages[0][0]  # e.g. "650"
-        
-        # Check if exact dosage exists in result
-        dose_found = False
-        for rd_val, rd_unit in result_dosages:
-            if rd_val == query_dose_value:
-                score += 0.4  # Big boost for exact dosage match
-                dose_found = True
-                break
-        
-        if not dose_found:
-            score -= 0.5  # Heavy penalty for wrong dosage
-    
-    # --- Step 4: Form mismatch penalty ---
-    # If query doesn't say "injection", penalize injection results
-    query_forms = {'tablet', 'tab', 'capsule', 'cap', 'syrup', 'injection', 'inj', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray'}
+        matched_doses = 0
+        for q_val, q_unit in query_dosages:
+            q_u = (q_unit or '').lower()
+            found_this = False
+            for rd_val, rd_unit in result_dosages:
+                if rd_val == q_val:
+                    r_u = (rd_unit or '').lower()
+                    if q_u and r_u and q_u != r_u:
+                        continue
+                    found_this = True
+                    break
+            if found_this:
+                matched_doses += 1
+
+        if matched_doses == len(query_dosages):
+            score += 0.4
+        elif matched_doses > 0:
+            # Combination/strength partially matches (e.g. 500 matches, 125 missing)
+            score -= 0.35
+        else:
+            score -= 0.5
+
+    # --- Step 4: Form mismatch & unintended combo-pack penalty ---
+    query_forms = ('tablet', 'tab', 'capsule', 'cap', 'syrup', 'injection', 'inj', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray')
     query_form = None
     result_form = None
-    
+
     for form in query_forms:
-        if form in query_lower:
+        if re.search(rf'\b{re.escape(form)}s?\b', query_lower):
             query_form = form
-        if form in name_lower:
-            result_form = form
-    
-    # If query has no explicit form, assume "tablet" (most common)
-    tablet_forms = {'tablet', 'tab', 'strip'}
+            break
+
+    if query_form and re.search(rf'\b{re.escape(query_form)}s?\b', combined_result):
+        result_form = query_form
+    else:
+        for form in query_forms:
+            if re.search(rf'\b{re.escape(form)}s?\b', combined_result):
+                result_form = form
+                break
+
     injection_forms = {'injection', 'inj', 'vial'}
-    
+
     if result_form in injection_forms and query_form not in injection_forms:
-        score -= 0.6  # Heavy penalty for injection when not asked
-    
+        score -= 0.6
+
     if result_form in {'syrup', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray'} and query_form != result_form:
-        score -= 0.3  # Penalty for wrong form
-    
+        score -= 0.3
+
+    if _COMBO_PACK_RE.search(combined_result) and not any(tok in query_lower for tok in ('combo', 'kit', '&', '+')):
+        score -= 0.95
+
+    # --- Step 5: Pack size & unit-vs-strip check ---
+    query_dose_vals = {qv for qv, _ in query_dosages}
+    q_pack = _extract_pack_spec(query_lower, query_dose_vals)
+    r_pack = _extract_pack_spec(combined_result, query_dose_vals)
+    if q_pack and r_pack:
+        q_qty, q_u = q_pack
+        r_qty, r_u = r_pack
+        if q_u == r_u:
+            if abs(q_qty - r_qty) < 1e-6:
+                score += 0.15
+            else:
+                ratio = max(q_qty, r_qty) / max(min(q_qty, r_qty), 1e-6)
+                score -= 0.45 if ratio >= 5.0 else 0.25
+        else:
+            score -= 0.25
+    elif r_pack and not q_pack:
+        r_qty, r_u = r_pack
+        # Slightly prefer multi-unit strips over loose single tablet/capsule listings
+        if r_u == 'count' and abs(r_qty - 1.0) < 1e-6 and re.search(r'\b1\s*(?:tablet|tab|capsule|cap)\b', combined_result):
+            score -= 0.1
+
     return max(0.0, min(1.0, score))
 
 
@@ -114,29 +234,31 @@ def pick_best_per_platform(query: str, results: List[Dict]) -> List[Dict]:
     From all results, pick the single best-matching result per platform.
     Uses relevance scoring to find the most accurate match.
     """
-    # Score all results
     scored = []
     for r in results:
-        score = compute_relevance_score(query, r['name'])
-        scored.append((score, r))
-    
-    # Group by platform, pick highest-scored result per platform
+        score = compute_relevance_score(query, r['name'], r.get('pack_size', '') or '')
+        in_stock_rank = 1 if r.get('in_stock', True) else 0
+        has_pack_rank = 1 if (r.get('pack_size') or '').strip() else 0
+        rank_key = (round(score, 6), in_stock_rank, has_pack_rank)
+        scored.append((score, rank_key, r))
+
+    # Group by platform, pick highest-ranked result per platform
     best_per_platform = {}
-    for score, r in scored:
+    for score, rank_key, r in scored:
         platform = r['platform']
-        if platform not in best_per_platform or score > best_per_platform[platform][0]:
-            best_per_platform[platform] = (score, r)
-    
+        if platform not in best_per_platform or rank_key > best_per_platform[platform][1]:
+            best_per_platform[platform] = (score, rank_key, r)
+
     # Filter out results with very low relevance (< 0.2)
     filtered = []
-    for platform, (score, r) in best_per_platform.items():
+    for platform, (score, _, r) in best_per_platform.items():
         if score >= 0.2:
             r['match_percentage'] = round(score * 100)
             filtered.append(r)
             logger.info(f"[{platform}] Best match: '{r['name']}' (score: {score:.2f})")
         else:
             logger.warning(f"[{platform}] Dropped '{r['name']}' — irrelevant (score: {score:.2f})")
-    
+
     return filtered
 
 
@@ -147,7 +269,19 @@ class UnifiedSearchEngine:
     """
     
     def __init__(self, delay: float = 1.0):
-        # Initialize scrapers
+        # Lazy imports allow relevance/unit utilities to be imported cleanly
+        # in lightweight environments without browser/HTML parser dependencies.
+        from scrapers.pharmeasy import PharmEasyScraper
+        from scrapers.amazon_pharmacy import AmazonPharmacyScraper
+        from scrapers.onemg_search import OneMgSearchScraper
+        from scrapers.apollo import ApolloScraper
+        from scrapers.netmeds_search import NetmedsSearchScraper
+        from scrapers.truemeds import TruemedsScraper
+        from scrapers.platinumrx import PlatinumRxScraper
+        from scrapers.medplus import MedplusScraper
+        from scrapers.config import SCRAPER_CONFIG
+
+        self._config = SCRAPER_CONFIG
         self.scrapers = [
             PharmEasyScraper(delay=delay),
             AmazonPharmacyScraper(delay=delay),
@@ -158,12 +292,13 @@ class UnifiedSearchEngine:
             PlatinumRxScraper(delay=delay),
             MedplusScraper(delay=delay)
         ]
-        # Per-platform yield tracking: name -> {"searched": int, "found": int}
+        # Per-platform yield tracking: name -> {"searched": int, "found": int, "errors": int, "consecutive_empty": int}
         self._platform_stats: Dict[str, Dict[str, int]] = {}
 
     async def _search_platform(self, scraper, query: str) -> List[Dict]:
         """Run search for a single platform asynchronously."""
         name = scraper.platform_name
+        had_error = False
         try:
             # Hard per-platform ceiling: a platform that connects but never
             # responds must not stall the whole gather() batch (and, in
@@ -171,24 +306,50 @@ class UnifiedSearchEngine:
             # search so the drift alarm still counts the query.
             results = await asyncio.wait_for(
                 scraper.search_async(query),
-                timeout=SCRAPER_CONFIG["per_platform_timeout_s"],
+                timeout=self._config["per_platform_timeout_s"],
             )
             logger.info(f"[{name}] Found {len(results)} raw results.")
         except asyncio.TimeoutError:
+            had_error = True
             logger.warning(
                 f"[{name}] Timed out after "
-                f"{SCRAPER_CONFIG['per_platform_timeout_s']}s — skipping this "
+                f"{self._config['per_platform_timeout_s']}s — skipping this "
                 f"platform for '{query}'.")
             results = []
         except Exception as e:
+            had_error = True
             logger.error(f"[{name}] Error: {e}")
             results = []
 
         # Record yield — turns silent selector drift into a visible signal.
-        stat = self._platform_stats.setdefault(name, {"searched": 0, "found": 0})
+        stat = self._platform_stats.setdefault(
+            name, {"searched": 0, "found": 0, "errors": 0, "consecutive_empty": 0}
+        )
         stat["searched"] += 1
         stat["found"] += len(results)
+        if had_error:
+            stat["errors"] += 1
+        if results:
+            stat["consecutive_empty"] = 0
+        else:
+            stat["consecutive_empty"] += 1
         return results
+
+    def dead_platforms(self, min_queries: int = 5) -> Set[str]:
+        """
+        Return lowercase platform names that appear broken/blocked in this run:
+        either 0 hits across >= min_queries searches, or >= 3 consecutive errors
+        with 0 total hits. Used by sync_and_scrape/db_queue to avoid marking a
+        broken platform's existing catalog prices as delisted.
+        """
+        dead = set()
+        for name, stat in self._platform_stats.items():
+            searched = stat.get("searched", 0)
+            found = stat.get("found", 0)
+            errors = stat.get("errors", 0)
+            if found == 0 and (searched >= min_queries or errors >= 3):
+                dead.add(name.lower())
+        return dead
 
     def yield_summary(self) -> str:
         """One-line per-platform yield summary (queries vs hits)."""
@@ -312,7 +473,7 @@ class UnifiedSearchEngine:
         for scraper in self.scrapers:
             try:
                 scraper.close()
-            except:
+            except Exception:
                 pass
 
     async def shutdown_async(self):
@@ -329,11 +490,11 @@ class UnifiedSearchEngine:
                     await stop()
                 except Exception as e:
                     logger.debug(f"scraper stop ignored: {e}")
+        from scrapers import browser_manager
         await browser_manager.shutdown()
 
 
 if __name__ == "__main__":
-    import json
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     
     query = "Dolo 650" if len(sys.argv) == 1 else sys.argv[1]
