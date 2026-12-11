@@ -1,0 +1,76 @@
+name: MedLens on Azure
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: MedLens job
+        type: choice
+        default: proof
+        options:
+          - proof
+          - hot
+          - daily
+          - discovery
+          - catalogue
+  schedule:
+    - cron: '0 */4 * * *'
+    - cron: '30 5,17 * * *'
+    - cron: '0 2 * * *'
+    - cron: '0 0 * * *'
+
+permissions: {}
+
+jobs:
+  trigger:
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || vars.MEDLENS_SCHEDULES_ENABLED == 'true')
+    name: Trigger MedLens
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    environment: medlens-azure
+    permissions:
+      id-token: write
+    env:
+      TASK: ${{ inputs.task || fromJSON('{"0 */4 * * *":"hot","30 5,17 * * *":"daily","0 2 * * *":"discovery","0 0 * * *":"catalogue"}')[github.event.schedule] }}
+    steps:
+      - name: Run MedLens on the VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TASK" in
+            proof|hot|daily|discovery|catalogue) ;;
+            *) exit 64 ;;
+          esac
+          endpoint="https://api.mymedisaathi.com/_ops/medlens/$TASK"
+          audience="https://api.mymedisaathi.com/_ops/medlens"
+          umask 077
+          auth=$(mktemp)
+          trap 'rm -f "$auth"' EXIT
+          refresh_token() {
+            local token
+            token=$(curl --silent --show-error --fail --max-time 15 \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$audience" | jq -er .value)
+            printf 'Authorization: Bearer %s\n' "$token" > "$auth"
+          }
+          request() {
+            curl --silent --show-error --fail-with-body --max-time 20 \
+              --retry 3 --retry-max-time 60 -H "@$auth" -X "$1" "$endpoint"
+          }
+          refresh_token
+          response=$(request POST)
+          for (( poll=0; ; poll++ )); do
+            status=$(jq -er .status <<< "$response")
+            [[ "$status" == "running" ]] || break
+            if (( poll % 4 == 0 )); then refresh_token; fi
+            sleep 25
+            response=$(request GET)
+          done
+          report=$(jq -er .report <<< "$response")
+          printf '%s\n' "$report"
+          {
+            printf '### MedLens %s\n\n' "$TASK"
+            printf 'Result **%s**\n\n' "$status"
+            awk 'NF { print "    " $0 }' <<< "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$status" == "success" ]]

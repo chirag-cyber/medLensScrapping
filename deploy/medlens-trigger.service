@@ -1,0 +1,19 @@
+[Unit]
+Description=MedLens GitHub Actions trigger
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=medlens-github
+Group=medlens-github
+WorkingDirectory=/var/lib/medlens-github
+ExecStart=/opt/medlens-trigger/venv/bin/python -B /opt/medlens-trigger/medlens-trigger.py
+Restart=on-failure
+UMask=0077
+PrivateTmp=true
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

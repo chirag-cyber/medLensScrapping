@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+  proof|hot|daily|discovery|catalogue) job=$1 ;;
+  *) exit 64 ;;
+esac
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unit="medlens@$job.service"
+exec 9>"/run/lock/medlens-github-$job.lock"
+if ! flock -n 9; then
+  printf 'MedLens %s already has a GitHub trigger in progress.\n' "$job"
+  exit 2
+fi
+case "$(systemctl show "$unit" -p ActiveState --value)" in
+  inactive|failed) ;;
+  *) printf 'MedLens %s is already running or unavailable.\n' "$job"; exit 2 ;;
+esac
+
+started=$(date +%s.%6N)
+result=0
+systemctl start "$unit" >/dev/null || result=$?
+status=$(systemctl show "$unit" -p ExecMainStatus --value)
+state=$(systemctl show "$unit" -p Result --value)
+printf 'MedLens %s on Azure, target DocumentDB.\n' "$job"
+
+# The repository is public. Publish only fixed report formats and numeric counts.
+report=$(journalctl -u "$unit" --since "@$started" --no-pager -o cat | awk '
+  /^MEDLENS_PROOF_PASS medicines=1 platforms=[0-9]+ price_rows=[0-9]+ code=[03]$/ { print }
+  $0 ~ /^[0-9,: .-]+ - INFO - (Hot|Shard) sync finished: \{\047total\047: [0-9]+, \047success\047: [0-9]+, \047failed\047: [0-9]+\}$/ {
+    sub(/^[0-9,: .-]+ - INFO - /, ""); print
+  }
+  $0 ~ /^[0-9,: .-]+ - INFO - Discovered [0-9]+ pending qualified misses to scrape\.$/ {
+    sub(/^[0-9,: .-]+ - INFO - /, ""); print
+  }
+  $0 ~ /^[0-9,: .-]+ - INFO - Scheduled run END — (OK|OK-BUT-DRIFT|FAILED) in [0-9]+\.[0-9]+s$/ {
+    sub(/^[0-9,: .-]+ - INFO - /, ""); print
+  }
+')
+if [[ -n $report ]]; then
+  printf '%s\n' "$report"
+fi
+if (( result != 0 )) || [[ $state != success ]]; then
+  printf 'VM service failed. Check its journal on Azure.\n'
+  exit 1
+fi
+if [[ $job == proof && $report != *MEDLENS_PROOF_PASS* ]]; then
+  printf 'DocumentDB write proof was missing.\n'
+  exit 1
+fi
+if [[ $job != proof && -z $report ]]; then
+  printf 'No scraper report was produced. Check the VM journal.\n'
+  exit 1
+fi
+case $status in
+  0) printf 'Result: completed\n' ;;
+  3) printf 'Result: completed with a scraper drift warning\n' ;;
+  *) printf 'Result: incomplete (exit %s)\n' "$status"; exit 1 ;;
+esac
