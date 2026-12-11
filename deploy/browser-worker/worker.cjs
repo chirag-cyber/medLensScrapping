@@ -2,7 +2,8 @@ const { writeFileSync } = require("node:fs");
 const { chromium } = require("playwright");
 const { WebSocket } = require("ws");
 
-const endpoint = "wss://api.mymedisaathi.com/_ops/medlens/browser";
+const endpoint = new URL("/_ops/medlens/browser", process.env.MEDLENS_RELAY_ORIGIN);
+endpoint.protocol = "wss:";
 const audience = "https://api.mymedisaathi.com/_ops/medlens";
 const maxPayload = 8 * 1024 * 1024;
 

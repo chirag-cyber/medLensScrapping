@@ -13,6 +13,10 @@ on:
           - daily
           - discovery
           - catalogue
+      vendor_proof:
+        description: Verify the vendor VM using the one-medicine proof
+        type: boolean
+        default: false
   schedule:
     - cron: '0 */4 * * *'
     - cron: '30 5,17 * * *'
@@ -32,6 +36,8 @@ jobs:
       id-token: write
       contents: read
     env:
+      VENDOR_PROOF: ${{ inputs.vendor_proof }}
+      MEDLENS_RELAY_ORIGIN: ${{ inputs.vendor_proof && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
       GITHUB_BROWSER: ${{ inputs.task == 'proof' || vars.MEDLENS_GITHUB_BROWSER == 'true' }}
       TASK: ${{ inputs.task || fromJSON('{"0 */4 * * *":"hot","30 5,17 * * *":"daily","0 2 * * *":"discovery","0 0 * * *":"catalogue"}')[github.event.schedule] }}
     steps:
@@ -52,7 +58,15 @@ jobs:
             proof|hot|daily|discovery|catalogue) ;;
             *) exit 64 ;;
           esac
-          endpoint="https://api.mymedisaathi.com/_ops/medlens/$TASK"
+          if [[ "$VENDOR_PROOF" == 'true' && "$TASK" != proof ]]; then
+            printf 'Vendor validation requires the proof task.\n' >&2
+            exit 64
+          fi
+          case "$MEDLENS_RELAY_ORIGIN" in
+            https://seller.mymedisaathi.com|https://api.mymedisaathi.com) ;;
+            *) exit 64 ;;
+          esac
+          endpoint="$MEDLENS_RELAY_ORIGIN/_ops/medlens/$TASK"
           audience="https://api.mymedisaathi.com/_ops/medlens"
           umask 077
           files=$(mktemp -d)
