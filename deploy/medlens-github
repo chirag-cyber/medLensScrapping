@@ -56,7 +56,8 @@ if (( result != 0 )) || [[ $state != success ]]; then
   printf 'VM service failed. Check its journal on Azure.\n'
   exit 1
 fi
-if [[ -n ${run_id:-} && $report != *"Connected to GitHub Chromium."* ]]; then
+# A scheduled run can finish without opening a browser if its queue is empty.
+if [[ $job == proof && -n ${run_id:-} && $report != *"Connected to GitHub Chromium."* ]]; then
   printf 'No GitHub Chromium connection was verified.\n'
   exit 1
 fi
