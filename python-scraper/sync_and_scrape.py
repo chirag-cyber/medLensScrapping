@@ -211,6 +211,34 @@ class ScrapeAndSync:
         similarity = len(intersection) / len(union)
         return similarity >= 0.5  # 50% overlap is a good threshold for complex combinations
 
+    async def _lookup_1mg_salt(self, candidate_name: str):
+        """Fetch salt composition + 1mg URL for candidate_name.
+        Returns (status, salt_str, url) where status is 'ok', 'empty', or 'error'.
+        """
+        try:
+            results_1mg = await self.engine.search_1mg_async(candidate_name)
+        except Exception as e:
+            logger.warning(f"1mg lookup error for '{candidate_name}': {e}")
+            return "error", "", ""
+
+        if not results_1mg:
+            return "empty", "", ""
+
+        from search_engine import compute_relevance_score
+        best_1mg_result = results_1mg[0]
+        best_score = 0
+        cand_lower = candidate_name.lower()
+        for r in results_1mg:
+            score = compute_relevance_score(cand_lower, r['name'].lower(), r.get('pack_size', '') or '')
+            if score > best_score:
+                best_score = score
+                best_1mg_result = r
+
+        candidate_1mg_url = best_1mg_result.get('url', '')
+        candidate_clinical = await self.clinical_fetcher.fetch_clinical_data_async(onemg_url=candidate_1mg_url)
+        candidate_salt = (candidate_clinical or {}).get('composition', '') or ''
+        return "ok", candidate_salt, candidate_1mg_url
+
     async def _validate_matches(self, query: str, best_matches: list, ground_truth_salt: str, is_new: bool) -> list:
         """Filter matches by checking brand name similarity OR salt composition match."""
         valid_matches = []
@@ -268,15 +296,13 @@ class ScrapeAndSync:
 
             logger.info(f"[{platform}] Validating generic substitution: '{price_name}'...")
 
-            # Fetch candidates from 1mg to find its salt
-            results_1mg = []
-            try:
-                results_1mg = await self.engine.search_1mg_async(price_name)
-            except Exception as e:
-                logger.warning(f"[{platform}] 1mg lookup error for '{price_name}': {e} — falling back to relevance.")
+            status, candidate_salt, _ = await self._lookup_1mg_salt(price_name)
+            if status == "error":
                 onemg_unavailable = True
-
-            if not results_1mg:
+                logger.warning(f"[{platform}] 1mg lookup failed for '{price_name}' — falling back to relevance.")
+                valid_matches.append(match)
+                continue
+            if status == "empty":
                 # Empty 1mg search results can mean 1mg is blocked/down or lacks this
                 # brand. Since the candidate already cleared pick_best_per_platform,
                 # accept on relevance rather than wiping valid matches from healthy
@@ -287,19 +313,6 @@ class ScrapeAndSync:
                 valid_matches.append(match)
                 continue
 
-            # Pick the 1mg result that best matches the candidate's title
-            best_1mg_result = results_1mg[0]
-            from search_engine import compute_relevance_score
-            best_score = 0
-            for r in results_1mg:
-                score = compute_relevance_score(price_name, r['name'].lower(), r.get('pack_size', '') or '')
-                if score > best_score:
-                    best_score = score
-                    best_1mg_result = r
-
-            candidate_1mg_url = best_1mg_result['url']
-            candidate_clinical = await self.clinical_fetcher.fetch_clinical_data_async(onemg_url=candidate_1mg_url)
-            candidate_salt = candidate_clinical.get('composition', '')
             normalized_candidate = self._normalize_salt(candidate_salt)
 
             if not normalized_candidate:
@@ -518,8 +531,147 @@ class ScrapeAndSync:
             logger.info(f"[pdp] Recovered platform(s) via direct PDP: {sorted(gained)}")
         return merged
 
+    @staticmethod
+    def _clean_candidate_query(raw_name: str) -> str:
+        """Strip trailing pack-count phrases (e.g. \"10's\", \"- Strip of 10 Tablets\") into a clean medicine query."""
+        text = " ".join(str(raw_name or "").split()).strip()
+        if not text:
+            return ""
+        text = re.sub(
+            r"\s*[-–—]?\s*\b(?:strip|pack|box|bottle|jar|tube|vial)\s+of\s+\d+\s*(?:tablets?|tabs?|capsules?|caps?|units?)?\b.*$",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"\s+\b\d+\s*'?s\b\s*$", "", text, flags=re.IGNORECASE)
+        return " ".join(text.split()).strip(" -–—")
+
+    async def _discover_same_salt_candidates(
+        self,
+        query: str,
+        med_id,
+        all_results: list,
+        best_matches: list,
+        clinical_info: dict,
+        existing_med_doc: Optional[dict],
+        ground_truth_salt: str,
+        verify_unlabelled: bool = False,
+        max_verify: int = 4,
+    ) -> list:
+        """Identify & queue genuine same-salt alternative brands not yet in db.medicines."""
+        db = getattr(self, "db", None)
+        if db is None:
+            return []
+        norm_truth = self._normalize_salt(ground_truth_salt)
+        if not norm_truth or not _salt_is_molecular(norm_truth):
+            return []
+
+        from db_queue import enqueue_discovery_candidates, is_valid_discovery_query, medicine_exists_by_identity
+
+        query_ident = parse_identity(query, ground_truth_salt)
+        matched_names = {self._clean_candidate_query(m.get("name", "")).lower() for m in (best_matches or [])}
+        confirmed = []
+        seen_clean = set()
+
+        def _consider_confirmed(raw_cand: str):
+            clean = self._clean_candidate_query(raw_cand)
+            key = clean.lower()
+            if not clean or key in seen_clean or key in matched_names:
+                return
+            if not is_valid_discovery_query(clean):
+                return
+            cand_ident = parse_identity(clean, ground_truth_salt)
+            if not cand_ident.brand or cand_ident.brand == query_ident.brand:
+                return
+            if is_same_medicine(query_ident, cand_ident):
+                return
+            seen_clean.add(key)
+            confirmed.append(clean)
+
+        # 1. Verified substitutes from 1mg clinical page / existing medicine doc (0 extra HTTP calls)
+        raw_subs = (clinical_info or {}).get("substitutes") or (existing_med_doc or {}).get("substitutes") or []
+        for sub in raw_subs:
+            sub_name = sub.get("name", "") if isinstance(sub, dict) else str(sub or "")
+            _consider_confirmed(sub_name)
+
+        # 2. Candidates returned during multi-platform search (inline composition first; optional 1mg verify)
+        dead_fn = getattr(getattr(self, "engine", None), "dead_platforms", None)
+        onemg_unavailable = "1mg" in dead_fn() if callable(dead_fn) else False
+        unlabelled = []
+        for res in (all_results or []):
+            clean = self._clean_candidate_query(res.get("name", ""))
+            key = clean.lower()
+            if not clean or key in seen_clean or key in matched_names:
+                continue
+            if not is_valid_discovery_query(clean):
+                continue
+            cand_ident = parse_identity(clean, ground_truth_salt)
+            if not cand_ident.brand or cand_ident.brand == query_ident.brand:
+                continue
+            if is_same_medicine(query_ident, cand_ident):
+                continue
+            # Require strength & form parity before considering a substitute for query's exact salt/form
+            if query_ident.strength_nums and cand_ident.strength_nums != query_ident.strength_nums:
+                continue
+            if query_ident.form and cand_ident.form and cand_ident.form != query_ident.form:
+                continue
+
+            inline_comp = (res.get("composition") or "").strip()
+            if inline_comp:
+                norm_inline = self._normalize_salt(inline_comp)
+                if norm_inline and _salt_is_molecular(norm_inline):
+                    if self._is_salt_match(norm_inline, norm_truth):
+                        seen_clean.add(key)
+                        confirmed.append(clean)
+                    continue
+
+            if verify_unlabelled and not onemg_unavailable and clean not in unlabelled:
+                unlabelled.append(clean)
+
+        checked = 0
+        for cand_name in unlabelled:
+            if checked >= max_verify or onemg_unavailable:
+                break
+            if cand_name.lower() in seen_clean:
+                continue
+            if medicine_exists_by_identity(db, cand_name, expected_salt=ground_truth_salt):
+                seen_clean.add(cand_name.lower())
+                continue
+            checked += 1
+            status, cand_salt, _ = await self._lookup_1mg_salt(cand_name)
+            if status == "error":
+                onemg_unavailable = True
+                break
+            if status != "ok" or not cand_salt:
+                continue
+            norm_cand = self._normalize_salt(cand_salt)
+            if norm_cand and _salt_is_molecular(norm_cand) and self._is_salt_match(norm_cand, norm_truth):
+                seen_clean.add(cand_name.lower())
+                confirmed.append(cand_name)
+
+        if not confirmed:
+            return []
+
+        queued = enqueue_discovery_candidates(
+            db,
+            confirmed,
+            source="substitute_discovery",
+            parent_med_id=med_id,
+            expected_salt=ground_truth_salt,
+            max_enqueue=10,
+        )
+        if queued:
+            logger.info(
+                f"Queued {len(queued)} verified same-salt alternative(s) for '{query}' "
+                f"({ground_truth_salt}): {queued}"
+            )
+        return queued
+
     async def _process_medicine(self, query: str, existing_med_id=None,
-                                force_clinical=False, seed_urls=None, run_id: str = None):
+                                force_clinical=False, seed_urls=None, run_id: str = None,
+                                allow_substitute_discovery: bool = True,
+                                verify_dropped_substitutes: bool = False,
+                                expand_substitutes: bool = False):
         """Searches all platforms and updates MongoDB."""
         t0 = time.time()
         logger.info(f"--- Processing: '{query}' (run_id: {run_id or 'none'}) ---")
@@ -825,6 +977,48 @@ class ScrapeAndSync:
             logger.info(
                 f"Recorded {len(history_rows)} price change(s) to history for '{query}'.")
         logger.info(f"Successfully scraped and synced '{query}'.\n")
+
+        if allow_substitute_discovery and ground_truth_salt:
+            try:
+                queued_subs = await self._discover_same_salt_candidates(
+                    query=query,
+                    med_id=med_id,
+                    all_results=all_results,
+                    best_matches=best_matches,
+                    clinical_info=clinical_info,
+                    existing_med_doc=existing_med_doc,
+                    ground_truth_salt=ground_truth_salt,
+                    verify_unlabelled=verify_dropped_substitutes or expand_substitutes,
+                )
+                if expand_substitutes and queued_subs:
+                    db = getattr(self, "db", None)
+                    for sub_query in queued_subs[:5]:
+                        logger.info(f"Expanding same-salt alternative '{sub_query}' across all platforms...")
+                        sub_ok = await self._process_medicine(
+                            sub_query,
+                            existing_med_id=None,
+                            force_clinical=True,
+                            run_id=run_id,
+                            allow_substitute_discovery=False,
+                            verify_dropped_substitutes=False,
+                            expand_substitutes=False,
+                        )
+                        if db is not None and getattr(db, "search_misses", None) is not None:
+                            now_sub = datetime.utcnow()
+                            db.search_misses.update_one(
+                                {"normalized_query": sub_query.lower()},
+                                {
+                                    "$set": {
+                                        "status": "SCRAPED" if sub_ok else "PENDING_DISCOVERY",
+                                        "last_discovery_attempt_at": now_sub,
+                                    },
+                                    "$inc": {"discovery_attempts": 1},
+                                },
+                            )
+                        await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.warning(f"Same-salt substitute discovery error for '{query}' (ignoring): {e}")
+
         return True
 
     @staticmethod
@@ -885,11 +1079,12 @@ class ScrapeAndSync:
                 f"falling back to non-transactional bulk write.")
             _ops(session=None)
 
-    async def scrape_new_async(self, query: str, seed_urls=None) -> bool:
+    async def scrape_new_async(self, query: str, seed_urls=None, expand_substitutes: bool = False) -> bool:
         """Async variant of scrape_new for callers that own the event loop / browser lifecycle."""
         return bool(await self._process_medicine(
             query, existing_med_id=None, force_clinical=True,
-            seed_urls=seed_urls))
+            seed_urls=seed_urls, verify_dropped_substitutes=True,
+            expand_substitutes=expand_substitutes))
 
     async def scrape_new_batch_async(self, queries, seed_urls_map=None) -> dict:
         """
@@ -956,7 +1151,7 @@ class ScrapeAndSync:
         except Exception as e:
             logger.debug(f"Could not write scraper_source_health: {e}")
 
-    def scrape_new(self, query: str, seed_urls=None):
+    def scrape_new(self, query: str, seed_urls=None, expand_substitutes: bool = False):
         """Scrape a single new medicine.
 
         `seed_urls` are hand-collected product-page URLs for this medicine (the
@@ -975,7 +1170,8 @@ class ScrapeAndSync:
             try:
                 return await self._process_medicine(
                     query, existing_med_id=None, force_clinical=True,
-                    seed_urls=seed_urls)
+                    seed_urls=seed_urls, verify_dropped_substitutes=True,
+                    expand_substitutes=expand_substitutes)
             finally:
                 await self.engine.shutdown_async()
 
@@ -1196,6 +1392,9 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true",
                         help="With --seed-url: validate and print what WOULD be "
                              "written, without touching the database")
+    parser.add_argument("--expand-substitutes", action="store_true",
+                        help="With --scrape: immediately scrape and insert salt-verified "
+                             "alternative brands discovered during search")
 
     args = parser.parse_args()
 
@@ -1216,7 +1415,11 @@ if __name__ == "__main__":
         if args.ensure_indexes:
             scraper.ensure_indexes()
         elif args.scrape:
-            scraper.scrape_new(args.scrape, seed_urls=args.url)
+            scraper.scrape_new(
+                args.scrape,
+                seed_urls=args.url,
+                expand_substitutes=args.expand_substitutes,
+            )
         elif args.sync_all:
             scraper.sync_all(
                 skip=args.skip,

@@ -2,7 +2,9 @@ import asyncio
 import logging
 import re
 from typing import List, Dict
+from urllib.parse import urlparse, parse_qs
 from scrapers.playwright_base import PlaywrightBaseScraper
+from scrapers.config import SCRAPER_CONFIG
 from scrapers.interface import PharmacyScraper, text_in_stock, clean_image_url
 
 logger = logging.getLogger(__name__)
@@ -146,6 +148,30 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
             ))
         return results
 
+    @staticmethod
+    def _url_matches_query(response_url: str, query: str) -> bool:
+        """
+        Verify a captured /api/v4/search/all response actually corresponds to
+        `query` via its `q=` query param, rejecting unrelated widget/trending calls.
+        """
+        try:
+            parsed = urlparse(response_url)
+            if "/api/v4/search/all" not in parsed.path:
+                return False
+            qs = parse_qs(parsed.query)
+            raw_q = (qs.get("q") or [""])[0]
+            q_norm = " ".join(re.sub(r'[-/+]+', ' ', raw_q.lower()).split())
+            exp_norm = " ".join(re.sub(r'[-/+]+', ' ', (query or "").lower()).split())
+            if not q_norm or not exp_norm:
+                return False
+            if q_norm == exp_norm:
+                return True
+            q_tokens = set(q_norm.split())
+            exp_tokens = set(exp_norm.split())
+            return bool(exp_tokens) and len(q_tokens & exp_tokens) / len(exp_tokens) >= 0.8
+        except Exception:
+            return False
+
     async def _search_once(self, query: str) -> List[Dict]:
         url = f"{self.BASE_URL}/search/all?name={query.replace(' ', '+')}"
 
@@ -154,7 +180,7 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
 
         async def _capture_search_api(response):
             try:
-                if "/api/v4/search/all" in response.url and response.status == 200:
+                if response.status == 200 and self._url_matches_query(response.url, query):
                     data = await response.json()
                     if isinstance(data, dict):
                         api_payloads.append(data)
@@ -164,14 +190,31 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
         try:
             page.on("response", _capture_search_api)
             logger.info(f"[{self.platform_name}] Navigating to {url}")
-            # Wait for the actual product tiles instead of a blind sleep.
-            await self.goto_and_wait(
-                page, url,
-                wait_selector=self.PRODUCT_SELECTOR,
-                response_substr="/api/v4/search/all",
-            )
 
-            # Prefer the structured /api/v4/search/all XHR response when captured.
+            nav_timeout = SCRAPER_CONFIG["nav_timeout_ms"]
+            sel_timeout = SCRAPER_CONFIG["selector_timeout_ms"]
+            nav_done = False
+
+            try:
+                async with page.expect_response(
+                    lambda r: r.status == 200 and self._url_matches_query(r.url, query),
+                    timeout=sel_timeout,
+                ) as resp_info:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout)
+                    nav_done = True
+                resp = await resp_info.value
+                payload = await resp.json()
+                if isinstance(payload, dict):
+                    api_results = self.parse_search_api_payload(payload)
+                    if api_results:
+                        logger.info(f"[{self.platform_name}] Parsed {len(api_results)} results from search API.")
+                        return api_results
+            except Exception as e:
+                if not nav_done:
+                    raise
+                logger.debug(f"[{self.platform_name}] Matched search API XHR not captured ({e}); checking DOM fallback.")
+                await self.wait_selector(page, self.PRODUCT_SELECTOR)
+
             for payload in api_payloads:
                 api_results = self.parse_search_api_payload(payload)
                 if api_results:

@@ -368,6 +368,68 @@ class TestValidationAndBatchHelpers(unittest.TestCase):
             compute_relevance_score("kep-ls syrup", "Kep LS Syrup 100ml"), 0.7
         )
 
+    def test_onemg_url_matches_query_rejects_trending_or_other_drug_calls(self):
+        self.assertTrue(
+            OneMgSearchScraper._url_matches_query(
+                "https://www.1mg.com/api/v4/search/all?q=Augmentin+625+Duo+Tablet&city=Gurgaon&per_page=10",
+                "Augmentin 625 Duo Tablet",
+            )
+        )
+        self.assertFalse(
+            OneMgSearchScraper._url_matches_query(
+                "https://www.1mg.com/api/v4/search/all?q=Dolo+650+Tablet&city=Gurgaon",
+                "Augmentin 625 Duo Tablet",
+            )
+        )
+        self.assertFalse(
+            OneMgSearchScraper._url_matches_query(
+                "https://www.1mg.com/api/v4/search/all?city=Gurgaon&types=sku",
+                "Augmentin 625 Duo Tablet",
+            )
+        )
+
+    def test_float_boundary_permite_passes_threshold(self):
+        # 0.5 + 0.2 - 0.5 == 0.19999999999999996 in raw IEEE-754 float; rounding ensures >= 0.2 passes
+        s = score("permite cream 60gm", "Permite 5 % Cream")
+        self.assertEqual(s, 0.2)
+        picked = pick_best_per_platform("permite cream 60gm", [
+            {
+                "platform": "1mg",
+                "name": "Permite 5 % Cream",
+                "pack_size": "",
+                "sale_price": 120.0,
+                "mrp": 135.0,
+                "in_stock": True,
+                "url": "https://www.1mg.com/drugs/permite-5-cream",
+            }
+        ])
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(picked[0]["match_percentage"], 20)
+
+    def test_extra_combo_strength_rejected_for_single_strength_query(self):
+        # Single-strength "Pan 40 Tablet" must NOT match combo "Jusgo Pan 75 mg/40 mg Tablet"
+        combo_score = score("Pan 40 Tablet", "Jusgo Pan 75 mg/40 mg Tablet")
+        exact_score = score("Pan 40 Tablet", "PAN 40 Tablet 15's")
+        self.assertLess(combo_score, 0.2)
+        self.assertGreaterEqual(exact_score, 0.9)
+        # Antibiotic total-strength combo sum (625 == 500mg + 125mg) remains valid
+        self.assertGreaterEqual(
+            score("Augmentin 625 Duo Tablet", "Augmentin 625 Duo 500mg/125mg Tablet"),
+            0.8,
+        )
+
+    def test_verbose_pharmeasy_names_match_concise_catalog_names(self):
+        s_bru = score(
+            "brufungin 70mg dry vial of 1 powder for injection",
+            "Brufungin 70 Injection",
+        )
+        s_mica = score(
+            "bd mica 50mg dry vial of 1 powder for injection",
+            "Bd Mica 50 Injection",
+        )
+        self.assertGreaterEqual(s_bru, 0.8)
+        self.assertGreaterEqual(s_mica, 0.8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

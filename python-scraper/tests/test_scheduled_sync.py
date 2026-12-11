@@ -165,6 +165,50 @@ class QueueRecurrenceTests(unittest.TestCase):
         self.assertTrue(by_platform["1mg"]["in_stock"])
         self.assertEqual(by_platform["1mg"]["freshness_state"], "Fresh")
 
+    def test_rebalance_four_to_eight_shards_preserves_locks_and_is_idempotent(self):
+        # 16 medicines originally initialized under 4 shards (shard_id in 0..3)
+        now = datetime.utcnow().replace(microsecond=0)
+        due_at = now + timedelta(hours=6)
+        future_lock = now + timedelta(minutes=15)
+        docs = []
+        for idx in range(16):
+            # Pick ObjectIds whose last 4 hex digits cover 0..7 deterministically
+            oid = ObjectId(f"65000000000000000000{idx:04x}")
+            self.db.medicines.insert_one({"_id": oid, "name": f"Med {idx}"})
+            docs.append({
+                "_id": oid,
+                "shard_id": idx % 4,
+                "sync_status": "IN_PROGRESS" if idx == 5 else "READY",
+                "lock_until": future_lock if idx == 6 else None,
+                "next_due_at": due_at,
+                "version": 1,
+            })
+        self.db.medicine_sync_state.insert_many(docs)
+
+        # First call with total_shards=8 rebalances non-locked/non-active docs across 0..7
+        db_queue.initialize_sync_states_if_needed(self.db, total_shards=8)
+        states = {d["_id"]: d for d in self.db.medicine_sync_state.find({})}
+
+        # Active IN_PROGRESS (idx=5 -> oid 5) and future lock_until (idx=6 -> oid 6) stay untouched
+        self.assertEqual(states[docs[5]["_id"]]["shard_id"], 5 % 4)
+        self.assertEqual(states[docs[5]["_id"]]["sync_status"], "IN_PROGRESS")
+        self.assertEqual(states[docs[6]["_id"]]["shard_id"], 6 % 4)
+        self.assertEqual(states[docs[6]["_id"]]["lock_until"], future_lock)
+
+        # Non-locked upper-shard docs (e.g. idx=4, 7, 12, 13, 14, 15) moved into shards 4..7 and kept next_due_at
+        for idx in (4, 7, 12, 13, 14, 15):
+            self.assertEqual(states[docs[idx]["_id"]]["shard_id"], idx % 8)
+            self.assertEqual(states[docs[idx]["_id"]]["next_due_at"], due_at)
+
+        # Repeated / concurrent calls (and hot-sync default total_shards=4) are idempotent and don't down-rebalance
+        db_queue.initialize_sync_states_if_needed(self.db, total_shards=8)
+        db_queue.initialize_sync_states_if_needed(self.db, total_shards=4)
+        after = {d["_id"]: d for d in self.db.medicine_sync_state.find({})}
+        self.assertEqual(after, states)
+
+        # Shards 4..7 can now claim medicines immediately
+        self.assertEqual(len(db_queue.claim_batch_atomic(self.db, 7, "shard7-run", 5)), 2)
+
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
@@ -357,6 +401,168 @@ class BrowserManagerLoopTests(unittest.TestCase):
         asyncio.run(use_and_shutdown())
         self.assertIsNone(browser_manager._lock)
         self.assertIsNone(browser_manager._lock_loop)
+
+
+class SubstituteDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient().MEDSAVE
+        self.med_id = ObjectId()
+        self.db.medicines.insert_one({
+            "_id": self.med_id,
+            "name": "sertanil 100mg",
+            "normalized_name": "sertanil 100mg",
+            "salt": "Sertraline (100mg)",
+        })
+        self.db.medicines.insert_one({
+            "name": "daxid 100mg tablet",
+            "normalized_name": "daxid 100mg tablet",
+            "salt": "Sertraline (100mg)",
+        })
+        self.scraper = ScrapeAndSync.__new__(ScrapeAndSync)
+        self.scraper.db = self.db
+        self.scraper.medicines_col = self.db.medicines
+        self.scraper.prices_col = self.db.prices
+        self.scraper.history_col = self.db.price_history
+        self.scraper.engine = SimpleNamespace(dead_platforms=lambda: set())
+        self.scraper.clinical_fetcher = MagicMock()
+
+    def test_enqueue_discovery_candidates_skips_existing_and_garbage(self):
+        queued = db_queue.enqueue_discovery_candidates(
+            self.db,
+            [
+                "Sertane 100mg Tablet",
+                "sertane 100mg tablet",
+                "Daxid 100mg Tablet",
+                "ab",
+                "a b c d e f g",
+            ],
+            parent_med_id=self.med_id,
+            expected_salt="Sertraline (100mg)",
+        )
+        self.assertEqual(queued, ["Sertane 100mg Tablet"])
+        doc = self.db.search_misses.find_one({"normalized_query": "sertane 100mg tablet"})
+        self.assertEqual(doc["status"], "PENDING_DISCOVERY")
+        self.assertEqual(doc["intent"], "QUALIFIED_MEDICINE")
+        self.assertEqual(doc["discovery_source"], "substitute_discovery")
+        self.assertEqual(
+            db_queue.enqueue_discovery_candidates(self.db, ["Sertane 100mg Tablet"], expected_salt="Sertraline (100mg)"),
+            [],
+        )
+
+    def test_discover_same_salt_candidates_verifies_dropped_brands_and_skips_wrong_drugs(self):
+        looked_up = []
+
+        async def fake_lookup(cand_name):
+            looked_up.append(cand_name)
+            mapping = {
+                "Sertane 100mg Tablet": ("ok", "Sertraline (100mg)", "https://www.1mg.com/drugs/sertane"),
+                "Sertin 100Mg Tablet": ("ok", "Sertraline (100mg)", "https://www.1mg.com/drugs/sertin"),
+                "Sertafake 100mg Tablet": ("ok", "Fluoxetine (20mg)", "https://www.1mg.com/drugs/fake"),
+            }
+            return mapping.get(cand_name, ("empty", "", ""))
+
+        self.scraper._lookup_1mg_salt = fake_lookup
+
+        all_results = [
+            {"platform": "1mg", "name": "Sertanil 100mg Tablet", "sale_price": 100.0},
+            {"platform": "apollo", "name": "Sertane 100mg Tablet 10's", "sale_price": 90.0},
+            {"platform": "netmeds", "name": "Sertin 100Mg Tablet 10'S", "sale_price": 88.0},
+            {"platform": "pharmeasy", "name": "Seradic Tc Strip Of 10 Tablets", "sale_price": 50.0},
+            {"platform": "truemeds", "name": "Sertamid Cream 20Gm", "sale_price": 110.0},
+            {"platform": "amazon_pharmacy", "name": "Sertafake 100mg Tablet 10's", "sale_price": 75.0},
+            {"platform": "platinumrx", "name": "Sertizest 100mg Tablet", "composition": "Sertraline 100mg", "sale_price": 80.0},
+        ]
+        clinical_info = {
+            "substitutes": [
+                {"name": "Daxid 100mg Tablet"},
+                {"name": "Zosert 100mg Tablet"},
+            ]
+        }
+
+        queued = asyncio.run(
+            self.scraper._discover_same_salt_candidates(
+                query="SERTANIL 100MG TABLET",
+                med_id=self.med_id,
+                all_results=all_results,
+                best_matches=[all_results[0]],
+                clinical_info=clinical_info,
+                existing_med_doc=None,
+                ground_truth_salt="Sertraline (100mg)",
+                verify_unlabelled=True,
+            )
+        )
+        self.assertEqual(
+            queued,
+            ["Zosert 100mg Tablet", "Sertizest 100mg Tablet", "Sertane 100mg Tablet", "Sertin 100Mg Tablet"],
+        )
+        self.assertNotIn("Seradic Tc Strip Of 10 Tablets", looked_up)
+        self.assertNotIn("Sertamid Cream 20Gm", looked_up)
+        self.assertIsNone(self.db.search_misses.find_one({"normalized_query": "sertin 100mg tablet 10's"}))
+        self.assertIsNone(self.db.search_misses.find_one({"normalized_query": "daxid 100mg tablet"}))
+        self.assertIsNone(self.db.search_misses.find_one({"normalized_query": "sertafake 100mg tablet"}))
+
+    def test_scrape_new_expand_substitutes_passes_flag_and_expands(self):
+        self.scraper.engine = SimpleNamespace(shutdown_async=AsyncMock())
+        self.scraper._process_medicine = AsyncMock(return_value=True)
+        self.assertTrue(self.scraper.scrape_new("SERTANIL 100MG TABLET", expand_substitutes=True))
+        self.scraper._process_medicine.assert_awaited_once_with(
+            "SERTANIL 100MG TABLET",
+            existing_med_id=None,
+            force_clinical=True,
+            seed_urls=None,
+            verify_dropped_substitutes=True,
+            expand_substitutes=True,
+        )
+
+    def test_process_medicine_expand_substitutes_inserts_discovered_brands(self):
+        self.scraper.client = None
+        self.scraper._write_prices_atomic = lambda med_id, price_entries, history_rows: (
+            self.db.prices.delete_many({"medicine_id": med_id}),
+            self.db.prices.insert_many(price_entries) if price_entries else None,
+        )
+        self.scraper.pdp_fetcher = SimpleNamespace(fetch_many_async=AsyncMock(return_value=[]))
+
+        async def fake_search_all(q):
+            q_low = q.lower()
+            if "sertanil" in q_low:
+                return [
+                    {"platform": "1mg", "name": "Sertanil 100mg Tablet", "url": "https://www.1mg.com/drugs/sertanil", "sale_price": 100.0, "mrp": 110.0},
+                    {"platform": "apollo", "name": "Sertane 100mg Tablet 10's", "url": "https://www.apollopharmacy.in/sertane", "sale_price": 90.0, "mrp": 100.0},
+                ]
+            if "sertane" in q_low:
+                return [
+                    {"platform": "1mg", "name": "Sertane 100mg Tablet", "url": "https://www.1mg.com/drugs/sertane", "sale_price": 92.0, "mrp": 100.0},
+                    {"platform": "apollo", "name": "Sertane 100mg Tablet 10's", "url": "https://www.apollopharmacy.in/sertane", "sale_price": 90.0, "mrp": 100.0},
+                ]
+            return []
+
+        self.scraper.engine = SimpleNamespace(
+            scrapers=[],
+            dead_platforms=lambda: set(),
+            search_all_async=fake_search_all,
+            search_selected_async=AsyncMock(return_value=[]),
+            search_1mg_async=AsyncMock(return_value=[{"name": "Sertane 100mg Tablet", "url": "https://www.1mg.com/drugs/sertane"}]),
+        )
+        self.scraper.clinical_fetcher = SimpleNamespace(
+            fetch_clinical_data_async=AsyncMock(return_value={"composition": "Sertraline (100mg)", "substitutes": []})
+        )
+
+        with patch("sync_and_scrape.asyncio.sleep", new=AsyncMock()):
+            ok = asyncio.run(
+                self.scraper._process_medicine(
+                    "SERTANIL 100MG TABLET",
+                    existing_med_id=None,
+                    force_clinical=True,
+                    expand_substitutes=True,
+                )
+            )
+        self.assertTrue(ok)
+        sertane_doc = self.db.medicines.find_one({"normalized_name": "sertane 100mg tablet"})
+        self.assertIsNotNone(sertane_doc)
+        self.assertEqual(sertane_doc["salt"], "Sertraline (100mg)")
+        self.assertEqual(self.db.prices.count_documents({"medicine_id": sertane_doc["_id"]}), 2)
+        miss = self.db.search_misses.find_one({"normalized_query": "sertane 100mg tablet"})
+        self.assertEqual(miss["status"], "SCRAPED")
 
 
 if __name__ == "__main__":

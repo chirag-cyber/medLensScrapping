@@ -12,7 +12,7 @@ import logging
 from datetime import datetime, timedelta
 from bson import ObjectId
 from pymongo import ReturnDocument, WriteConcern
-from pymongo.errors import OperationFailure
+from pymongo.errors import BulkWriteError, OperationFailure
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,96 @@ def mark_discovery_failure(
     return "PENDING_DISCOVERY"
 
 
+def medicine_exists_by_identity(db, raw_query: str, expected_salt: str = "") -> bool:
+    """Return True if a medicine matching raw_query + expected_salt already exists in db.medicines."""
+    import re
+    from medicine_identity import parse_identity, is_same_medicine, brand_prefix
+
+    norm_name = (raw_query or "").strip().lower()
+    if not norm_name:
+        return True
+    medicines_col = getattr(db, "medicines", None)
+    if medicines_col is None:
+        return False
+    if medicines_col.find_one({"normalized_name": norm_name}, {"_id": 1}):
+        return True
+    cand_ident = parse_identity(norm_name, expected_salt or "")
+    prefix = brand_prefix(norm_name)
+    if not prefix:
+        return False
+    anchored = f"^{re.escape(prefix)}"
+    for existing in medicines_col.find(
+        {"normalized_name": {"$regex": anchored, "$options": "i"}},
+        {"normalized_name": 1, "name": 1, "salt": 1},
+    ):
+        existing_ident = parse_identity(
+            existing.get("normalized_name") or existing.get("name") or "",
+            existing.get("salt", ""),
+        )
+        if is_same_medicine(cand_ident, existing_ident):
+            return True
+    return False
+
+
+def enqueue_discovery_candidates(
+    db,
+    candidates,
+    *,
+    source: str = "substitute_discovery",
+    parent_med_id=None,
+    expected_salt: str = "",
+    max_enqueue: int = 10,
+) -> list:
+    """Queue verified same-salt missing medicines into db.search_misses for discovery."""
+    if db is None or not candidates:
+        return []
+    misses_col = getattr(db, "search_misses", None)
+    if misses_col is None:
+        return []
+
+    now = datetime.utcnow()
+    seen_norm = set()
+    queued = []
+    for raw in candidates:
+        if len(queued) >= max_enqueue:
+            break
+        raw_query = " ".join(str(raw or "").split()).strip()
+        norm_query = raw_query.lower()
+        if not raw_query or norm_query in seen_norm:
+            continue
+        if not is_valid_discovery_query(raw_query):
+            continue
+        seen_norm.add(norm_query)
+        if medicine_exists_by_identity(db, raw_query, expected_salt=expected_salt):
+            continue
+
+        set_on_insert = {
+            "raw_query": raw_query,
+            "intent": "QUALIFIED_MEDICINE",
+            "status": "PENDING_DISCOVERY",
+            "discovery_source": source,
+            "first_seen_at": now,
+        }
+        if parent_med_id is not None:
+            set_on_insert["parent_medicine_id"] = parent_med_id
+        if expected_salt:
+            set_on_insert["expected_salt"] = expected_salt
+
+        res = misses_col.update_one(
+            {"normalized_query": norm_query},
+            {
+                "$inc": {"hit_count": 1},
+                "$setOnInsert": set_on_insert,
+                "$set": {"last_seen_at": now},
+            },
+            upsert=True,
+        )
+        if getattr(res, "upserted_id", None) is not None:
+            queued.append(raw_query)
+
+    return queued
+
+
 def is_storage_quota_error(error: Exception) -> bool:
     """Atlas uses code 8000 for multiple errors; only classify storage failures."""
     return isinstance(error, OperationFailure) and any(
@@ -106,6 +196,77 @@ def compute_hot_priority_score(demand_7d: int, demand_prior_7d: int, staleness_h
     return float((demand_7d * trend_multiplier) + (0.5 * staleness_hours))
 
 
+def _deterministic_shard_id(med_id, total_shards: int) -> int:
+    """Deterministically map a medicine _id into 0..total_shards-1."""
+    raw = str(med_id)
+    try:
+        return int(raw[-4:], 16) % total_shards
+    except ValueError:
+        return sum(ord(ch) for ch in raw) % total_shards
+
+
+def _rebalance_shards_if_needed(db, total_shards: int) -> int:
+    """Idempotently spread existing sync_state docs across 0..total_shards-1 when expanded.
+
+    Safe under concurrent matrix startup:
+    - Does not shrink shards when a higher shard count is already active (e.g. hot-sync default=4).
+    - Preserves active IN_PROGRESS / lock_until claims and never resets next_due_at or last_synced_at.
+    """
+    if total_shards <= 1:
+        return 0
+
+    existing_count = db.medicine_sync_state.count_documents({})
+    if existing_count < total_shards:
+        return 0
+
+    # If a higher shard index already exists (e.g. 8-shard catalog roll is active while
+    # hot-sync calls with default total_shards=4), never down-rebalance.
+    if db.medicine_sync_state.find_one({"shard_id": {"$gte": total_shards}}, {"_id": 1}) is not None:
+        return 0
+
+    has_upper_half = db.medicine_sync_state.find_one(
+        {"shard_id": {"$gte": total_shards // 2}}, {"_id": 1}
+    ) is not None
+    missing_top_shard = (
+        existing_count >= total_shards * 2
+        and db.medicine_sync_state.find_one({"shard_id": total_shards - 1}, {"_id": 1}) is None
+    )
+    if has_upper_half and not missing_top_shard:
+        return 0
+
+    now = datetime.utcnow()
+    ids_by_shard: dict[int, list] = {}
+    for doc in db.medicine_sync_state.find({}, {"_id": 1, "shard_id": 1}):
+        med_id = doc["_id"]
+        target_shard = _deterministic_shard_id(med_id, total_shards)
+        if doc.get("shard_id") != target_shard:
+            ids_by_shard.setdefault(target_shard, []).append(med_id)
+
+    updated = 0
+    col = db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority"))
+    for target_shard, shard_ids in ids_by_shard.items():
+        for start in range(0, len(shard_ids), 5000):
+            chunk = shard_ids[start:start + 5000]
+            res = col.update_many(
+                {
+                    "_id": {"$in": chunk},
+                    "shard_id": {"$ne": target_shard},
+                    "sync_status": {"$ne": "IN_PROGRESS"},
+                    "$or": [
+                        {"lock_until": {"$exists": False}},
+                        {"lock_until": None},
+                        {"lock_until": {"$lte": now}},
+                    ],
+                },
+                {"$set": {"shard_id": target_shard}},
+            )
+            updated += res.modified_count
+
+    if updated:
+        logger.info("Rebalanced %d medicine_sync_state records across %d shards.", updated, total_shards)
+    return updated
+
+
 def initialize_sync_states_if_needed(db, total_shards: int = 4):
     """
     Ensures every medicine document in `medicines` has a corresponding
@@ -113,9 +274,13 @@ def initialize_sync_states_if_needed(db, total_shards: int = 4):
     Uses memory-efficient streaming to avoid large Mongo $nin query limits.
     """
     logger.info("Verifying operational sync state synchronization...")
+    highest = db.medicine_sync_state.find_one({}, {"shard_id": 1}, sort=[("shard_id", -1)])
+    effective_shards = max(total_shards, int(highest["shard_id"]) + 1) if highest and isinstance(highest.get("shard_id"), int) else total_shards
+
     existing_count = db.medicine_sync_state.count_documents({})
     total_meds = db.medicines.count_documents({})
     if existing_count >= total_meds and total_meds > 0:
+        _rebalance_shards_if_needed(db, total_shards)
         logger.info("Operational sync state fully initialized (%d / %d records).", existing_count, total_meds)
         return
 
@@ -124,15 +289,28 @@ def initialize_sync_states_if_needed(db, total_shards: int = 4):
     
     inserts = []
     total_inserted = 0
-    
+
+    def _flush_inserts(batch):
+        nonlocal total_inserted
+        if not batch:
+            return
+        try:
+            db.medicine_sync_state.insert_many(batch, ordered=False)
+            total_inserted += len(batch)
+        except BulkWriteError as bwe:
+            non_dup = [err for err in bwe.details.get("writeErrors", []) if err.get("code") != 11000]
+            if non_dup:
+                raise
+            total_inserted += int(bwe.details.get("nInserted") or 0)
+
     cursor = db.medicines.find({}, {"_id": 1})
     for doc in cursor:
         med_id = doc["_id"]
         if med_id in existing_state_ids:
             continue
-            
+
         # Deterministic shard assignment based on ObjectId hash
-        shard_id = int(str(med_id)[-4:], 16) % total_shards
+        shard_id = _deterministic_shard_id(med_id, effective_shards)
         inserts.append({
             "_id": med_id,
             "shard_id": shard_id,
@@ -149,16 +327,16 @@ def initialize_sync_states_if_needed(db, total_shards: int = 4):
             "version": 1
         })
         if len(inserts) >= 1000:
-            db.medicine_sync_state.insert_many(inserts, ordered=False)
-            total_inserted += len(inserts)
+            _flush_inserts(inserts)
             existing_state_ids.update(d["_id"] for d in inserts)
             logger.info("Initialized %d / %d medicine_sync_state records...", total_inserted, total_meds - existing_count)
             inserts = []
             
     if inserts:
-        db.medicine_sync_state.insert_many(inserts, ordered=False)
-        total_inserted += len(inserts)
+        _flush_inserts(inserts)
         logger.info("Sync state initialization complete: inserted %d records.", total_inserted)
+
+    _rebalance_shards_if_needed(db, total_shards)
 
 
 def recover_stale_in_progress(db, stale_timeout_sec: int = 1200):

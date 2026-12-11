@@ -25,14 +25,23 @@ _PACK_COUNT_RE = re.compile(
 # When stripping pack descriptors before dosage extraction, keep volume/weight tokens
 # (30gm, 100ml) so queries like "canesten cream 30gm" still match "Tube Of 30Gm Cream".
 _PACK_DOSE_STRIP_RE = re.compile(
-    r'(?:strip|pack|box|bottle|tube|jar|vial|sachet|blister)s?\s+of\s+'
-    r'(\d+(?:\.\d+)?)\s*(?:tablets?|tabs?|capsules?|caps?|sachets?|vials?|units?)\b'
+    r'(?:strip|pack|box|bottle|tube|jar|vial|ampoule|sachet|blister)s?\s+of\s+'
+    r'\d+(?:\.\d+)?(?!\s*(?:mg|mcg|ml|l|gm|g)\b)'
+    r'(?:\s*(?:tablets?|tabs?|capsules?|caps?|sachets?|vials?|ampoules?|units?|powder))?\b'
     r'|(\d+)\s*(?:strip|strips)\b'
     r"|(\d+)'s\b"
     r'|(\d+)s\b'
     r'|\b1\s+(?:tablet|tab|capsule|cap)\b',
     re.IGNORECASE,
 )
+
+_BRAND_FILLER_WORDS = frozenset({
+    'of', 'in', 'for', 'with', 'to', 'and',
+    'dry', 'vial', 'vials', 'strip', 'strips', 'pack', 'packs',
+    'box', 'bottle', 'tube', 'jar', 'blister', 'ampoule', 'ampoules',
+    'sachet', 'sachets', 'powder', 'tablet', 'tablets', 'tab', 'tabs',
+    'capsule', 'capsules', 'cap', 'caps', 'unit', 'units',
+})
 
 _COMBO_PACK_RE = re.compile(
     r'\b(?:combo\s+pack|combo\s+of|pack\s+of\s+\d+|buy\s+\d+\s+get)\b',
@@ -113,14 +122,19 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
     query_for_dose = _PACK_DOSE_STRIP_RE.sub(' ', query_lower)
     name_for_dose = _PACK_DOSE_STRIP_RE.sub(' ', name_lower)
 
-    dosage_pattern = re.compile(r'(\d+\.?\d*)\s*(mg|ml|gm|mcg|g)?', re.IGNORECASE)
+    dosage_pattern = re.compile(r'(\d+\.?\d*)\s*(mg|ml|gm|mcg|iu|g|%)?', re.IGNORECASE)
     query_dosages = dosage_pattern.findall(query_for_dose)
     result_dosages = dosage_pattern.findall(name_for_dose)
+    # Also inspect pack_size for volume/weight pack doses (e.g. "tube of 60 gm")
+    if pack_lower:
+        for p_val, p_unit in dosage_pattern.findall(pack_lower):
+            if p_unit and p_unit.lower() in ('ml', 'gm', 'g'):
+                result_dosages.append((p_val, p_unit))
 
-    # Extract brand name (non-dosage, non-pack-descriptor words; split hyphens like "kep-ls")
+    # Extract brand name (non-dosage, non-pack-descriptor words; split hyphens like "kep-ls").
     brand_words = [
         w for w in re.sub(r'[-/]+', ' ', query_lower).split()
-        if not re.match(r'^\d+\.?\d*(mg|ml|gm|mcg|g)?$', w, re.IGNORECASE)
+        if not re.match(r'^\d+\.?\d*(mg|ml|gm|mcg|iu|g|%)?$', w, re.IGNORECASE)
         and not _PACK_STRIP_TOKEN_RE.match(w)
     ]
 
@@ -140,7 +154,9 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
                 found_word = word in name_lower
             if found_word:
                 score += 0.2
-            else:
+            elif word not in _BRAND_FILLER_WORDS:
+                # Avoid penalizing concise catalog names when verbose packaging
+                # filler ("dry", "vial", "of", "powder", "for", "tablet") is omitted.
                 score -= 0.2
 
         # Penalize conflicting single-letter brand variants (e.g. query "minokem n" vs result "minokem-f")
@@ -152,7 +168,7 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
             if res_variant and res_variant.group(1) != first_variant_match:
                 score -= 0.45
 
-    # --- Step 3: Multi-dosage match (checks ALL strengths in query) ---
+    # --- Step 3: Multi-dosage match (checks ALL strengths in query & rejects extra combo strengths) ---
     if query_dosages:
         matched_doses = 0
         for q_val, q_unit in query_dosages:
@@ -175,6 +191,31 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
             score -= 0.35
         else:
             score -= 0.5
+
+        # Penalize extra unmatched active pharmaceutical strengths in result
+        # (e.g. query "Pan 40" vs combo "Jusgo Pan 75 mg/40 mg Tablet").
+        query_val_set = {qv for qv, _ in query_dosages}
+        unmatched_active_vals = []
+        for rd_val, rd_unit in result_dosages:
+            if rd_unit and rd_unit.lower() in ('mg', 'mcg', 'iu') and rd_val not in query_val_set:
+                try:
+                    unmatched_active_vals.append(float(rd_val))
+                except ValueError:
+                    pass
+        if unmatched_active_vals:
+            # Allow antibiotic total-strength combos like 625 == 500mg + 125mg
+            explained_by_sum = False
+            if len(unmatched_active_vals) >= 2:
+                total_unmatched = sum(unmatched_active_vals)
+                for qv in query_val_set:
+                    try:
+                        if abs(float(qv) - total_unmatched) < 1e-6:
+                            explained_by_sum = True
+                            break
+                    except ValueError:
+                        pass
+            if not explained_by_sum:
+                score -= 0.95
 
     # --- Step 4: Form mismatch & unintended combo-pack penalty ---
     query_forms = ('tablet', 'tab', 'capsule', 'cap', 'syrup', 'injection', 'inj', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray')
@@ -226,7 +267,7 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
         if r_u == 'count' and abs(r_qty - 1.0) < 1e-6 and re.search(r'\b1\s*(?:tablet|tab|capsule|cap)\b', combined_result):
             score -= 0.1
 
-    return max(0.0, min(1.0, score))
+    return round(max(0.0, min(1.0, score)), 4)
 
 
 def pick_best_per_platform(query: str, results: List[Dict]) -> List[Dict]:
@@ -249,10 +290,10 @@ def pick_best_per_platform(query: str, results: List[Dict]) -> List[Dict]:
         if platform not in best_per_platform or rank_key > best_per_platform[platform][1]:
             best_per_platform[platform] = (score, rank_key, r)
 
-    # Filter out results with very low relevance (< 0.2)
+    # Filter out results with very low relevance (< 0.2), avoiding float epsilon drops
     filtered = []
     for platform, (score, _, r) in best_per_platform.items():
-        if score >= 0.2:
+        if round(score, 4) >= 0.2:
             r['match_percentage'] = round(score * 100)
             filtered.append(r)
             logger.info(f"[{platform}] Best match: '{r['name']}' (score: {score:.2f})")
