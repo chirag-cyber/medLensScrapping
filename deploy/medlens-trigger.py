@@ -66,9 +66,9 @@ def run_job(run_id, task):
 
 
 class TriggerHandler(BaseHTTPRequestHandler):
-    def send_json(self, status, **fields):
+    def send_json(self, status_code, **fields):
         body = json.dumps(fields).encode()
-        self.send_response(status)
+        self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
