@@ -23,7 +23,7 @@ CLAIMS = {
 }
 TASKS = {"proof", "hot", "daily", "discovery", "catalogue"}
 KEYS = jwt.PyJWKClient(f"{ISSUER}/.well-known/jwks", timeout=5)
-DB = "/var/lib/medlens-github/runs.sqlite3"
+DB = "/var/lib/medlens-github/state/runs.sqlite3"
 ROOT_COMMAND = "/usr/local/bin/medlens-github"
 TOKEN_REQUIRED = ["exp", "iat", "nbf", *CLAIMS, "event_name", "run_id"]
 
