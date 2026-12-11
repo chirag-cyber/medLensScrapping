@@ -23,7 +23,6 @@ on:
     - cron: '37 5,15 * * *'
     - cron: '47 3 * * *'
     - cron: '47 7 * * *'
-    - cron: '22 19 * * *' # Temporary schedule verification
 
 permissions: {}
 
@@ -41,7 +40,7 @@ jobs:
       VENDOR_PROOF: ${{ inputs.vendor_proof }}
       MEDLENS_RELAY_ORIGIN: ${{ inputs.vendor_proof && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
       GITHUB_BROWSER: ${{ inputs.task == 'proof' || vars.MEDLENS_GITHUB_BROWSER == 'true' }}
-      TASK: ${{ inputs.task || fromJSON('{"37 2,6,10,14 * * *":"hot","37 5,15 * * *":"daily","47 3 * * *":"discovery","47 7 * * *":"catalogue","22 19 * * *":"hot"}')[github.event.schedule] }}
+      TASK: ${{ inputs.task || fromJSON('{"37 2,6,10,14 * * *":"hot","37 5,15 * * *":"daily","47 3 * * *":"discovery","47 7 * * *":"catalogue"}')[github.event.schedule] }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: env.GITHUB_BROWSER == 'true'
