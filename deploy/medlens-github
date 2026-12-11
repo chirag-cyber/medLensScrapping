@@ -18,6 +18,16 @@ case "$(systemctl show "$unit" -p ActiveState --value)" in
   *) printf 'MedLens %s is already running or unavailable.\n' "$job"; exit 2 ;;
 esac
 
+runtime="/run/medlens-browser/$job.env"
+rm -f "$runtime"
+if IFS= read -r run_id; then
+  [[ "$run_id" =~ ^[0-9]{1,24}$ ]] || exit 64
+  umask 077
+  printf 'MEDLENS_BROWSER_RUN=%s\n' "$run_id" > "$runtime"
+  trap 'rm -f "$runtime"' EXIT
+  printf 'Chromium on GitHub, database operations on Azure.\n'
+fi
+
 started=$(date +%s.%6N)
 result=0
 systemctl start "$unit" >/dev/null || result=$?
@@ -28,6 +38,7 @@ printf 'MedLens %s on Azure, target DocumentDB.\n' "$job"
 # The repository is public. Publish only fixed report formats and numeric counts.
 report=$(journalctl -u "$unit" --since "@$started" --no-pager -o cat | awk '
   /^MEDLENS_PROOF_PASS medicines=1 platforms=[0-9]+ price_rows=[0-9]+ code=[03]$/ { print }
+  $0 == "Connected to GitHub Chromium." { print }
   $0 ~ /^[0-9,: .-]+ - INFO - (Hot|Shard) sync finished: \{\047total\047: [0-9]+, \047success\047: [0-9]+, \047failed\047: [0-9]+\}$/ {
     sub(/^[0-9,: .-]+ - INFO - /, ""); print
   }
@@ -43,6 +54,10 @@ if [[ -n $report ]]; then
 fi
 if (( result != 0 )) || [[ $state != success ]]; then
   printf 'VM service failed. Check its journal on Azure.\n'
+  exit 1
+fi
+if [[ -n ${run_id:-} && $report != *"Connected to GitHub Chromium."* ]]; then
+  printf 'No GitHub Chromium connection was verified.\n'
   exit 1
 fi
 if [[ $job == proof && $report != *MEDLENS_PROOF_PASS* ]]; then

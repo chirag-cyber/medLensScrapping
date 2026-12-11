@@ -13,6 +13,7 @@ don't race, and auto-relaunched if it becomes detached/closed.
 
 import asyncio
 import logging
+import os
 from typing import Optional
 
 from playwright.async_api import async_playwright, Browser, Playwright
@@ -66,6 +67,17 @@ async def get_browser() -> Browser:
 
         if _playwright is None:
             _playwright = await async_playwright().start()
+
+        run_id = os.getenv("MEDLENS_BROWSER_RUN")
+        if run_id:
+            # A remote run must never fall back to starting Chromium on Azure.
+            _browser = await _playwright.chromium.connect(
+                f"ws://127.0.0.1:8753/{run_id}",
+                headers={"Authorization": f"Bearer {os.environ['MEDLENS_BROWSER_LOCAL_KEY']}"},
+                timeout=15000,
+            )
+            print("Connected to GitHub Chromium.", flush=True)
+            return _browser
 
         try:
             _browser = await _playwright.chromium.launch(

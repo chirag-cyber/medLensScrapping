@@ -3,7 +3,6 @@
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import re
 import sqlite3
 import subprocess
 from threading import Thread
@@ -11,51 +10,20 @@ import time
 
 import jwt
 
-ISSUER = "https://token.actions.githubusercontent.com"
-AUDIENCE = "https://api.mymedisaathi.com/_ops/medlens"
-CLAIMS = {
-    "repository_id": "1196288256",
-    "repository_owner_id": "72035335",
-    "ref": "refs/heads/master",
-    "workflow_ref": "chirag-cyber/medLensScrapping/.github/workflows/medlens-azure.yml@refs/heads/master",
-    "environment": "medlens-azure",
-    "runner_environment": "github-hosted",
-}
+from medlens_identity import workflow_run
+
 TASKS = {"proof", "hot", "daily", "discovery", "catalogue"}
-KEYS = jwt.PyJWKClient(f"{ISSUER}/.well-known/jwks", timeout=5)
 DB = "/var/lib/medlens-github/state/runs.sqlite3"
 ROOT_COMMAND = "/usr/local/bin/medlens-github"
-TOKEN_REQUIRED = ["exp", "iat", "nbf", *CLAIMS, "event_name", "run_id"]
 
 
-def workflow_run(authorization):
-    if not authorization.startswith("Bearer ") or len(authorization) > 8192:
-        raise jwt.InvalidTokenError("Missing workflow token")
-    token = authorization.removeprefix("Bearer ")
-    kid = jwt.get_unverified_header(token).get("kid")
-    key = next((candidate.key for candidate in KEYS.get_signing_keys() if candidate.key_id == kid), None)
-    if key is None:
-        raise jwt.InvalidTokenError("Unknown signing key")
-    claims = jwt.decode(
-        token, key, algorithms=["RS256"], audience=AUDIENCE, issuer=ISSUER,
-        options={"require": TOKEN_REQUIRED},
-    )
-    if any(claims[name] != value for name, value in CLAIMS.items()):
-        raise jwt.InvalidTokenError("Unexpected workflow")
-    if claims["event_name"] not in {"workflow_dispatch", "schedule"}:
-        raise jwt.InvalidTokenError("Unexpected event")
-    run_id = claims["run_id"]
-    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{1,24}", run_id):
-        raise jwt.InvalidTokenError("Invalid run ID")
-    return run_id, claims["event_name"]
-
-
-def run_job(run_id, task):
+def run_job(run_id, task, remote_browser):
     status, report = "failure", "The VM could not complete the trigger. Check its journal."
+    browser_run = f"{run_id}\n" if remote_browser else ""
     try:
         result = subprocess.run(
             ["/usr/bin/sudo", "-n", ROOT_COMMAND, task], stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, timeout=21600, check=False,
+            stderr=subprocess.DEVNULL, input=browser_run, text=True, timeout=21600, check=False,
         )
         status = "success" if result.returncode == 0 else "failure"
         report = result.stdout[:8192] or report
@@ -96,7 +64,8 @@ class TriggerHandler(BaseHTTPRequestHandler):
                     (run_id, task, int(time.time())),
                 )
                 if row.rowcount:
-                    Thread(target=run_job, args=(run_id, task), daemon=True).start()
+                    remote_browser = self.headers.get("X-MedLens-Browser") == "github"
+                    Thread(target=run_job, args=(run_id, task, remote_browser), daemon=True).start()
             row = db.execute("SELECT task, status, report FROM runs WHERE id=?", (run_id,)).fetchone()
         if row is None or row[0] != task:
             return self.send_json(409, status="no matching trigger for this run")

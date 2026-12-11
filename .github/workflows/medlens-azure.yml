@@ -30,9 +30,20 @@ jobs:
     environment: medlens-azure
     permissions:
       id-token: write
+      contents: read
     env:
+      GITHUB_BROWSER: ${{ inputs.task == 'proof' || vars.MEDLENS_GITHUB_BROWSER == 'true' }}
       TASK: ${{ inputs.task || fromJSON('{"0 */4 * * *":"hot","30 5,17 * * *":"daily","0 2 * * *":"discovery","0 0 * * *":"catalogue"}')[github.event.schedule] }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: env.GITHUB_BROWSER == 'true'
+        with:
+          persist-credentials: false
+      - name: Install GitHub Chromium
+        if: env.GITHUB_BROWSER == 'true'
+        run: |
+          npm ci --prefix deploy/browser-worker --ignore-scripts
+          deploy/browser-worker/node_modules/.bin/playwright install --with-deps chromium
       - name: Run MedLens on the VM
         shell: bash
         run: |
@@ -44,8 +55,32 @@ jobs:
           endpoint="https://api.mymedisaathi.com/_ops/medlens/$TASK"
           audience="https://api.mymedisaathi.com/_ops/medlens"
           umask 077
-          auth=$(mktemp)
-          trap 'rm -f "$auth"' EXIT
+          files=$(mktemp -d)
+          auth="$files/authorization"
+          worker_pid=
+          cleanup() {
+            if [[ -n "$worker_pid" ]]; then
+              kill "$worker_pid" 2>/dev/null || true
+              wait "$worker_pid" 2>/dev/null || true
+            fi
+            rm -rf "$files"
+          }
+          trap cleanup EXIT
+          browser_header=()
+          if [[ "$GITHUB_BROWSER" == 'true' ]]; then
+            node deploy/browser-worker/worker.cjs "$files/browser-ready" &
+            worker_pid=$!
+            for _ in {1..45}; do
+              [[ -f "$files/browser-ready" ]] && break
+              kill -0 "$worker_pid" 2>/dev/null || break
+              sleep 1
+            done
+            if [[ ! -f "$files/browser-ready" ]]; then
+              printf 'GitHub Chromium relay failed.\n' >&2
+              exit 1
+            fi
+            browser_header=(-H 'X-MedLens-Browser: github')
+          fi
           refresh_token() {
             local token
             token=$(curl --silent --show-error --fail --max-time 15 \
@@ -55,7 +90,7 @@ jobs:
           }
           request() {
             curl --silent --show-error --fail-with-body --max-time 20 \
-              --retry 3 --retry-max-time 60 -H "@$auth" -X "$1" "$endpoint"
+              --retry 3 --retry-max-time 60 -H "@$auth" "${browser_header[@]}" -X "$1" "$endpoint"
           }
           refresh_token
           response=$(request POST)
