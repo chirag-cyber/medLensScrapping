@@ -42,7 +42,8 @@ jobs:
     env:
       VENDOR_PROOF: ${{ inputs.vendor_proof }}
       MEDLENS_RELAY_ORIGIN: ${{ inputs.vendor_proof && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
-      GITHUB_BROWSER: ${{ inputs.schedule_run_id != '' || inputs.task == 'proof' || vars.MEDLENS_GITHUB_BROWSER == 'true' }}
+      # All scrape tasks, including manual dispatches, use the GitHub Chromium relay.
+      GITHUB_BROWSER: 'true'
       TASK: ${{ inputs.task }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
