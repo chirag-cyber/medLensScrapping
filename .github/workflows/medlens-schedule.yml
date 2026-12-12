@@ -24,7 +24,7 @@ jobs:
         shell: bash
         run: |
           case "$MEDLENS_TASK" in
-            hot|daily|discovery|catalogue|proof) ;;
+            hot|daily|discovery|catalogue) ;;
             *) exit 64 ;;
           esac
           gh workflow run medlens-azure.yml --repo "$GITHUB_REPOSITORY" --ref master \
