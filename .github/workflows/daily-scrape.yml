@@ -1,0 +1,15 @@
+name: Daily Scrape
+
+on:
+  schedule:
+    - cron: '37 5,15 * * *'
+
+permissions: {}
+
+jobs:
+  dispatch:
+    permissions:
+      actions: write
+    uses: ./.github/workflows/medlens-schedule.yml
+    with:
+      task: daily

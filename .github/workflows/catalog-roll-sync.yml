@@ -1,0 +1,15 @@
+name: Catalog Roll Sync (Sharded Matrix)
+
+on:
+  schedule:
+    - cron: '47 7 * * *'
+
+permissions: {}
+
+jobs:
+  dispatch:
+    permissions:
+      actions: write
+    uses: ./.github/workflows/medlens-schedule.yml
+    with:
+      task: catalogue

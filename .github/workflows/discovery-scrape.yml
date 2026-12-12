@@ -1,0 +1,15 @@
+name: Discovery Scrape (Search Misses & New Catalog)
+
+on:
+  schedule:
+    - cron: '47 3 * * *'
+
+permissions: {}
+
+jobs:
+  dispatch:
+    permissions:
+      actions: write
+    uses: ./.github/workflows/medlens-schedule.yml
+    with:
+      task: discovery

@@ -1,0 +1,16 @@
+name: Hot Sync (High-Priority Demand)
+
+on:
+  schedule:
+    - cron: '37 2,6,10,14 * * *'
+    - cron: '23 7 12 12 *'
+
+permissions: {}
+
+jobs:
+  dispatch:
+    permissions:
+      actions: write
+    uses: ./.github/workflows/medlens-schedule.yml
+    with:
+      task: ${{ github.event.schedule == '23 7 12 12 *' && 'proof' || 'hot' }}

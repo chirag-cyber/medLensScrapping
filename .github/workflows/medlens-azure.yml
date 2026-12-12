@@ -1,4 +1,5 @@
 name: MedLens on Azure
+run-name: MedLens ${{ inputs.task }} ${{ inputs.schedule_run_id && format('from schedule {0}', inputs.schedule_run_id) || '' }}
 
 on:
   workflow_dispatch:
@@ -17,18 +18,20 @@ on:
         description: Verify the vendor VM using the one-medicine proof
         type: boolean
         default: false
-  schedule:
-    # Korea VM runs from 07:30 to 00:30 IST. Leave time to finish before shutdown.
-    - cron: '37 2,6,10,14 * * *'
-    - cron: '37 5,15 * * *'
-    - cron: '47 3 * * *'
-    - cron: '47 7 * * *'
+      schedule_run_id:
+        description: GitHub run that dispatched this scheduled job
+        type: string
+        default: ''
 
 permissions: {}
 
+concurrency:
+  group: medlens-worker-${{ inputs.task }}
+  cancel-in-progress: false
+
 jobs:
   trigger:
-    if: github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || vars.MEDLENS_SCHEDULES_ENABLED == 'true')
+    if: github.ref == 'refs/heads/master' && (inputs.schedule_run_id == '' || vars.MEDLENS_SCHEDULES_ENABLED == 'true')
     name: Trigger MedLens
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -39,8 +42,8 @@ jobs:
     env:
       VENDOR_PROOF: ${{ inputs.vendor_proof }}
       MEDLENS_RELAY_ORIGIN: ${{ inputs.vendor_proof && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
-      GITHUB_BROWSER: ${{ inputs.task == 'proof' || vars.MEDLENS_GITHUB_BROWSER == 'true' }}
-      TASK: ${{ inputs.task || fromJSON('{"37 2,6,10,14 * * *":"hot","37 5,15 * * *":"daily","47 3 * * *":"discovery","47 7 * * *":"catalogue"}')[github.event.schedule] }}
+      GITHUB_BROWSER: ${{ inputs.schedule_run_id != '' || inputs.task == 'proof' || vars.MEDLENS_GITHUB_BROWSER == 'true' }}
+      TASK: ${{ inputs.task }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: env.GITHUB_BROWSER == 'true'

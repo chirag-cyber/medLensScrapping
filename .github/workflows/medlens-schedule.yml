@@ -1,0 +1,31 @@
+name: Dispatch scheduled MedLens job
+
+on:
+  workflow_call:
+    inputs:
+      task:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/master' && github.run_attempt == 1 && vars.MEDLENS_SCHEDULES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MEDLENS_TASK: ${{ inputs.task }}
+    steps:
+      - name: Dispatch GitHub Chromium worker
+        shell: bash
+        run: |
+          case "$MEDLENS_TASK" in
+            hot|daily|discovery|catalogue|proof) ;;
+            *) exit 64 ;;
+          esac
+          gh workflow run medlens-azure.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f task="$MEDLENS_TASK" -f schedule_run_id="$GITHUB_RUN_ID"
