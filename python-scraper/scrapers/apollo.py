@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from typing import List, Dict, Tuple
+from urllib.parse import quote
 from scrapers.playwright_base import PlaywrightBaseScraper
 from scrapers.interface import PharmacyScraper, text_in_stock, img_src_from_soup
 
@@ -21,6 +22,8 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
     """
 
     BASE_URL = "https://www.apollopharmacy.in"
+    IMAGE_CDN_BASE = "https://images.apollo247.in/pub/media"
+    SEARCH_API_SUBSTR = "search-service/v5/fullSearch"
 
     # Apollo renders results from an XHR; wait on the product links it produces.
     PRODUCT_SELECTOR = 'a[href*="/otc/"], a[href*="/medicine/"]'
@@ -133,14 +136,138 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
 
         return vals[0], vals[0]
 
+    @staticmethod
+    def _extract_api_pack_size(labels, name: str = "") -> str:
+        """Select clean pack label from Apollo additionalDetails.labels or product title."""
+        if isinstance(labels, list):
+            clean_labels = [str(lb).strip() for lb in labels if str(lb or "").strip()]
+            for lb in clean_labels:
+                if re.search(r'\d', lb):
+                    return lb
+            for lb in clean_labels:
+                if lb.lower() not in {"strip", "box", "bottle", "pack", "tube", "jar"}:
+                    return lb
+        m = re.search(r'\d+(?:\.\d+)?\s*(?:Tablet|Capsule|ml|gm|g|sachet|vial)s?', name or "", re.IGNORECASE)
+        return m.group(0) if m else ""
+
+    def parse_search_api_payload(self, payload: dict) -> List[Dict]:
+        """Parse Apollo search-service/v5/fullSearch JSON response cleanly."""
+        if not isinstance(payload, dict):
+            return []
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        details = data.get("productDetails") if isinstance(data.get("productDetails"), dict) else data
+        raw_items = details.get("products") or []
+        results: List[Dict] = []
+        seen_urls = set()
+
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("name") or "").strip()
+            if not name:
+                continue
+
+            url_key = (item.get("urlKey") or item.get("slug") or item.get("url") or "").strip().lstrip("/")
+            if not url_key:
+                continue
+            if url_key.startswith("http"):
+                product_url = url_key
+            elif url_key.startswith(("otc/", "medicine/")):
+                product_url = f"{self.BASE_URL}/{url_key}"
+            else:
+                prefix = "medicine" if item.get("isPrescriptionRequired") else "otc"
+                product_url = f"{self.BASE_URL}/{prefix}/{url_key}"
+
+            if product_url in seen_urls:
+                continue
+            seen_urls.add(product_url)
+
+            try:
+                mrp = float(item.get("price") or 0)
+            except (TypeError, ValueError):
+                mrp = 0.0
+            try:
+                special = float(item.get("specialPrice") or 0)
+            except (TypeError, ValueError):
+                special = 0.0
+            sale_price = special if special > 0 else mrp
+            if sale_price <= 0:
+                continue
+            if mrp < sale_price:
+                mrp = sale_price
+
+            in_stock = True
+            for key in ("isInStock", "inStock"):
+                if key in item and item[key] is not None:
+                    val = item[key]
+                    if isinstance(val, bool):
+                        in_stock = val
+                    elif isinstance(val, (int, float)):
+                        in_stock = val != 0
+                    else:
+                        low = str(val).strip().lower()
+                        if low in ("false", "0", "no", "out", "sold", "unavailable"):
+                            in_stock = False
+                        elif low in ("true", "1", "yes"):
+                            in_stock = True
+            for key in ("outOfStock", "isOutOfStock"):
+                if key in item and item[key] is not None:
+                    val = item[key]
+                    if (
+                        (isinstance(val, bool) and val)
+                        or (isinstance(val, (int, float)) and val != 0)
+                        or (isinstance(val, str) and val.strip().lower() in ("true", "1", "yes"))
+                    ):
+                        in_stock = False
+            for key in ("stockStatus", "status"):
+                if item.get(key) is not None:
+                    status_raw = str(item.get(key)).strip().lower()
+                    if status_raw == "0" or any(
+                        tok in status_raw for tok in ("out", "sold", "unavail", "inactive", "disabled")
+                    ):
+                        in_stock = False
+
+            labels = (item.get("additionalDetails") or {}).get("labels") if isinstance(item.get("additionalDetails"), dict) else []
+            pack_size = self._extract_api_pack_size(labels, name)
+
+            thumb = (item.get("thumbnail") or "").strip()
+            if thumb.startswith("http"):
+                image_url = thumb
+            elif thumb:
+                image_url = f"{self.IMAGE_CDN_BASE}{thumb if thumb.startswith('/') else '/' + thumb}"
+            else:
+                image_url = ""
+
+            results.append(self._standardize_result(
+                name=name,
+                url=product_url,
+                mrp=mrp,
+                sale_price=sale_price,
+                pack_size=pack_size,
+                manufacturer="",
+                in_stock=in_stock,
+                image_url=image_url,
+            ))
+        return results
+
     async def _search_once(self, query: str) -> List[Dict]:
-        url = f"{self.BASE_URL}/search-medicines/{query.replace(' ', '%20')}"
+        encoded_query = quote((query or "").strip(), safe="")
+        url = f"{self.BASE_URL}/search-medicines/{encoded_query}"
 
         page = await self.get_page()
+        html = ""
         try:
             logger.info(f"[{self.platform_name}] Navigating to {url}")
-            # Wait for the product links to render instead of networkidle+sleep.
-            await self.goto_and_wait(page, url, wait_selector=self.PRODUCT_SELECTOR)
+            # Capture structured fullSearch XHR JSON first; fall back cleanly to DOM cards.
+            api_payload = await self.goto_and_wait(page, url, response_substr=self.SEARCH_API_SUBSTR)
+            if isinstance(api_payload, dict):
+                api_results = self.parse_search_api_payload(api_payload)
+                if api_results:
+                    logger.info(f"[{self.platform_name}] Parsed {len(api_results)} results from fullSearch API.")
+                else:
+                    logger.info(f"[{self.platform_name}] fullSearch API returned 0 products for {query!r}.")
+                return api_results
+            await self.wait_selector(page, self.PRODUCT_SELECTOR)
             html = await page.content()
         except Exception as e:
             logger.debug(f"[{self.platform_name}] Navigation timeout/error (ignoring): {e}")

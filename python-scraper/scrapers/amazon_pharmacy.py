@@ -1,12 +1,36 @@
-import json
-import re
+import asyncio
 import logging
-from typing import List, Dict
+import random
+import re
+import time
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote_plus, urljoin
+
+import requests
 from bs4 import BeautifulSoup
+
 from scrapers.base import BaseScraper
-from scrapers.interface import PharmacyScraper, text_in_stock, img_src_from_soup
+from scrapers.interface import PharmacyScraper, img_src_from_soup, text_in_stock
 
 logger = logging.getLogger(__name__)
+
+_CHROME_UAS = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+]
+
+_HAS_FORM_RE = re.compile(
+    r"\b(?:tablets?|tabs?|capsules?|caps?|syrups?|syps?|creams?|gels?|ointments?|"
+    r"injections?|injs?|vials?|drops?|suspensions?|powders?|solutions?|solns?|"
+    r"inhalers?|sprays?|lotions?|sachets?|rotacaps?|respules?|syringes?|pens?|"
+    r"cartridges?|prefilled|pfs|gargles?|shampoos?|soaps?|oils?|pastes?|granules?|"
+    r"balms?|washes?)\b"
+    r"|[a-z]{3,}(?:gel|cream|ointment|balm|wash)\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:ml|l|gm)\b"
+    r"|/\s*ml\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_price(text: str) -> float:
@@ -29,65 +53,153 @@ def _parse_price(text: str) -> float:
 class AmazonPharmacyScraper(BaseScraper, PharmacyScraper):
     """
     Amazon Pharmacy automated scraper.
-    Parses HTML search results using standard Amazon selectors.
+    Uses fast HTTP search first (with fail-fast 503 cookie reset rather than
+    urllib3's 14s same-UA retry stall), falling back to shared Playwright
+    Chromium on 503 throttling when running asynchronously.
     """
 
     BASE_URL = "https://www.amazon.in"
+
+    def __init__(self, delay: float = 0):
+        # Disable urllib3's same-header/same-cookie 503 exponential backoff
+        # (2s+4s+8s = 14s/call -> >30s engine timeout) so 503s reset cookies & rotate fast.
+        super().__init__(delay=delay, max_retries=0, timeout=12)
+        self._ua = random.choice(_CHROME_UAS)
 
     @property
     def platform_name(self) -> str:
         return "amazon_pharmacy"
 
-    async def search_async(self, query: str) -> List[Dict]:
-        """Async search for Amazon Pharmacy."""
-        import asyncio
-        return await asyncio.to_thread(self.search_medicine, query)
+    @staticmethod
+    def _build_search_query(query: str) -> str:
+        clean = re.sub(r"\s+", " ", (query or "")).strip()
+        if not clean:
+            return ""
+        if _HAS_FORM_RE.search(clean):
+            return clean
+        return f"{clean} tablet"
 
-    def search_medicine(self, query: str) -> List[Dict]:
-        """Search Amazon Pharmacy."""
-        # Note: Amazon Pharmacy search adds 'pharmacy' or 'medicine' keywords
-        search_query = f"{query} tablet".replace(' ', '+')
-        url = f"{self.BASE_URL}/s?k={search_query}"
-        
-        # Amazon is strict about headers
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Referer': 'https://www.amazon.in/'
-        }
-        
-        # Use underlying session directly to set custom headers if needed
-        self.session.headers.update(headers)
+    @classmethod
+    def _build_search_url(cls, query: str) -> str:
+        search_query = cls._build_search_query(query)
+        return f"{cls.BASE_URL}/s?k={quote_plus(search_query)}"
 
-        # Amazon intermittently 503s on bot heuristics (~1 in 8 requests). Each
-        # self.get() rotates the User-Agent, so a fresh attempt almost always
-        # recovers — retry a few times on empty before giving up.
-        html = None
-        for attempt in range(3):
-            html = self.get(url)
-            if html:
-                break
-            logger.warning(f"[Amazon] Empty/blocked response (attempt {attempt + 1}/3) for '{query}', retrying...")
+    @staticmethod
+    def _is_captcha_page(html: str) -> bool:
         if not html:
-            logger.error(f"[Amazon] Failed to fetch search page for query: {query}")
+            return False
+        return "validateCaptcha" in html or "Type the characters you see" in html
+
+    def _build_http_headers(self) -> Dict[str, str]:
+        return {
+            "User-Agent": self._ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Referer": "https://www.amazon.in/",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+        }
+
+    def _fetch_html_http(self, url: str, query: str) -> Tuple[Optional[str], bool]:
+        """Fetch Amazon search HTML via requests. Returns (html, blocked_by_captcha)."""
+        for attempt in range(2):
+            self._rate_limit()
+            self._last_request_time = time.time()
+            try:
+                resp = self.session.get(
+                    url, headers=self._build_http_headers(), timeout=self.timeout
+                )
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"[Amazon] Request error (attempt {attempt + 1}/2) for '{query}': {e}")
+                self.session.cookies.clear()
+                self._ua = random.choice(_CHROME_UAS)
+                continue
+
+            if resp.status_code == 200:
+                if self._is_captcha_page(resp.text):
+                    logger.warning(f"[Amazon] CAPTCHA challenge returned for '{query}'; aborting without bypass.")
+                    return None, True
+                return resp.text, False
+
+            logger.warning(
+                f"[Amazon] HTTP {resp.status_code} (attempt {attempt + 1}/2) for '{query}', resetting session..."
+            )
+            self.session.cookies.clear()
+            self._ua = random.choice(_CHROME_UAS)
+            if attempt == 0:
+                time.sleep(random.uniform(0.4, 0.8))
+
+        return None, False
+
+    async def _fetch_html_playwright(self, url: str, query: str) -> Optional[str]:
+        """Fallback fetch via shared Playwright browser when HTTP is 503-throttled."""
+        try:
+            from scrapers import browser_manager
+            from scrapers.config import SCRAPER_CONFIG
+        except Exception as e:
+            logger.debug(f"[Amazon] Playwright unavailable for fallback: {e}")
+            return None
+
+        ctx = None
+        page = None
+        try:
+            browser = await browser_manager.get_browser()
+            ctx = await browser.new_context(
+                user_agent=random.choice(_CHROME_UAS),
+                viewport={"width": 1366, "height": 768},
+                locale="en-IN",
+            )
+            page = await ctx.new_page()
+            resp = await page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=SCRAPER_CONFIG.get("nav_timeout_ms", 20000),
+            )
+            status = resp.status if resp else None
+            html = await page.content()
+            if self._is_captcha_page(html):
+                logger.warning(f"[Amazon] Playwright hit CAPTCHA for '{query}'; aborting without bypass.")
+                return None
+            if status and status >= 400:
+                logger.warning(f"[Amazon] Playwright fallback HTTP {status} for '{query}'")
+                return None
+            return html
+        except Exception as e:
+            logger.warning(f"[Amazon] Playwright fallback failed for '{query}': {e}")
+            return None
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+
+    def _parse_html(self, html: str) -> List[Dict]:
+        """Parse Amazon search result HTML into standardized product dicts."""
+        if not html or self._is_captcha_page(html):
             return []
 
         soup = BeautifulSoup(html, 'lxml')
         results = soup.find_all('div', attrs={'data-component-type': 's-search-result'})
-        
+
         standardized_results = []
         for item in results:
             name_tag = item.find('h2')
             if not name_tag:
                 continue
-            
+
             name = name_tag.get_text(strip=True)
-            
-            # Skip non-medicines roughly
-            if 'tablet' not in name.lower() and 'syrup' not in name.lower() and 'capsule' not in name.lower():
-                # Just a rough heuristic, we can adjust later
-                pass
+            if not name:
+                continue
 
             # Amazon now renders the title <h2> INSIDE the product <a> (the
             # anchor is the parent, not a child). Resolve the link whether it's
@@ -98,7 +210,7 @@ class AmazonPharmacyScraper(BaseScraper, PharmacyScraper):
                 link_tag = item.find('a', class_='a-link-normal', href=True)
             if not (link_tag and link_tag.get('href')):
                 continue
-            product_url = f"{self.BASE_URL}{link_tag.get('href')}"
+            product_url = urljoin(self.BASE_URL, link_tag.get('href'))
 
             # Price: prefer the `a-offscreen` span, which always carries the
             # clean, layout-independent full price ('₹1,234.00'). Fall back to the
@@ -157,10 +269,43 @@ class AmazonPharmacyScraper(BaseScraper, PharmacyScraper):
                 image_url=img_src_from_soup(
                     item.find('img', class_='s-image') or item, self.BASE_URL)
             ))
-            
+
         return standardized_results
 
+    async def search_async(self, query: str) -> List[Dict]:
+        """Async search for Amazon Pharmacy with fast HTTP and Playwright 503 fallback."""
+        clean_query = (query or "").strip()
+        if not clean_query:
+            return []
+
+        url = self._build_search_url(clean_query)
+        html, saw_captcha = await asyncio.to_thread(self._fetch_html_http, url, clean_query)
+        if html:
+            return self._parse_html(html)
+        if saw_captcha:
+            return []
+
+        pw_html = await self._fetch_html_playwright(url, clean_query)
+        if not pw_html:
+            logger.error(f"[Amazon] Failed to fetch search page for query: {clean_query}")
+            return []
+        return self._parse_html(pw_html)
+
+    def search_medicine(self, query: str) -> List[Dict]:
+        """Search Amazon Pharmacy synchronously."""
+        clean_query = (query or "").strip()
+        if not clean_query:
+            return []
+
+        url = self._build_search_url(clean_query)
+        html, _ = self._fetch_html_http(url, clean_query)
+        if not html:
+            logger.error(f"[Amazon] Failed to fetch search page for query: {clean_query}")
+            return []
+        return self._parse_html(html)
+
 if __name__ == "__main__":
+    import json
     import sys
     logging.basicConfig(level=logging.INFO)
     query = "Dolo 650" if len(sys.argv) == 1 else sys.argv[1]

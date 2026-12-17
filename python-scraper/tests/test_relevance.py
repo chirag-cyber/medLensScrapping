@@ -430,6 +430,239 @@ class TestValidationAndBatchHelpers(unittest.TestCase):
         self.assertGreaterEqual(s_bru, 0.8)
         self.assertGreaterEqual(s_mica, 0.8)
 
+    def test_apollo_fullsearch_api_payload_parser(self):
+        scraper = ApolloScraper()
+        payload = {
+            "errorCode": 0,
+            "data": {
+                "productDetails": {
+                    "products": [
+                        {
+                            "name": "Dolo-650 Tablet 15's",
+                            "urlKey": "dolo-650mg-tablet-15-s",
+                            "thumbnail": "/catalog/product/D/O/DOL0026_1_1.jpg",
+                            "status": "in-stock",
+                            "isPrescriptionRequired": 0,
+                            "price": 32.0,
+                            "specialPrice": 28.5,
+                            "additionalDetails": {"labels": ["Strip", "15 Tablet"]},
+                        },
+                        {
+                            "name": "Augmentin 625 Duo Tablet 10's",
+                            "urlKey": "augmentin-duo-625mg-tablet",
+                            "thumbnail": "/catalog/product/a/u/aug0004_2.jpg",
+                            "status": "out-of-stock",
+                            "isPrescriptionRequired": 1,
+                            "price": 196.5,
+                            "specialPrice": 196.5,
+                            "additionalDetails": {"labels": ["10 Tablet"]},
+                        },
+                    ]
+                }
+            },
+        }
+        parsed = scraper.parse_search_api_payload(payload)
+        self.assertEqual(len(parsed), 2)
+        otc, rx = parsed[0], parsed[1]
+        self.assertEqual(otc["url"], "https://www.apollopharmacy.in/otc/dolo-650mg-tablet-15-s")
+        self.assertEqual(otc["mrp"], 32.0)
+        self.assertEqual(otc["sale_price"], 28.5)
+        self.assertEqual(otc["pack_size"], "15 Tablet")
+        self.assertTrue(otc["in_stock"])
+        self.assertEqual(otc["image_url"], "https://images.apollo247.in/pub/media/catalog/product/D/O/DOL0026_1_1.jpg")
+        self.assertEqual(rx["url"], "https://www.apollopharmacy.in/medicine/augmentin-duo-625mg-tablet")
+        self.assertFalse(rx["in_stock"])
+
+    def test_onemg_query_variants_and_http_fallback_rescues_brand(self):
+        scraper = OneMgSearchScraper()
+        variants = scraper._build_query_variants("Augmentin 625 Duo Tablet")
+        self.assertEqual(variants, ["Augmentin 625 Duo Tablet", "Augmentin 625 Duo"])
+
+        import asyncio
+        calls = []
+
+        def fake_http(q):
+            calls.append(q)
+            if q == "Augmentin 625 Duo Tablet":
+                return [{"name": "Dolo 650 Tablet", "sale_price": 30.8, "mrp": 32.28}]
+            return [{"name": "Augmentin 625 Duo Tablet", "sale_price": 188.0, "mrp": 196.65}]
+
+        scraper._fetch_search_api_http_sync = fake_http
+        results = asyncio.run(scraper._search_once("Augmentin 625 Duo Tablet"))
+        self.assertEqual(calls, ["Augmentin 625 Duo Tablet", "Augmentin 625 Duo"])
+        self.assertEqual(results[0]["name"], "Augmentin 625 Duo Tablet")
+
+    def test_slash_pair_unit_inheritance_matches_vymada_combo_sum(self):
+        s = score("Vymada 100mg Tablet", "Vymada 100 49/51mg Tablet 14s")
+        self.assertGreaterEqual(s, 0.9)
+        # Wrong combo strengths must still fail even with unit propagation
+        self.assertLess(score("Vymada 100mg Tablet", "Vymada 100 50/500mg Tablet"), 0.3)
+        # Distinct numbers without trailing unit stay distinct
+        self.assertLess(score("Glycomet-GP 2 Tablet", "Glycomet-GP 2/1000mg Tablet"), 0.2)
+
+    def test_unrequested_variant_modifier_tiebreaker_prefers_plain_skus(self):
+        # Plain SKUs must strictly outscore unrequested variant SKUs
+        plain_montair = score("Montair LC Tablet", "Montair LC Tablet 15s")
+        kid_montair = score("Montair LC Tablet", "Montair Lc Kid Tablet 10s")
+        self.assertGreater(plain_montair, kid_montair)
+
+        plain_azith = score("Azithral 500 Tablet", "Azithral 500 Tablet 5s")
+        si_azith = score("Azithral 500 Tablet", "Azithral Si 500 Tablet")
+        a_azith = score("Azithral 500 Tablet", "Azithral-A Tablet")
+        self.assertGreater(plain_azith, si_azith)
+        self.assertGreater(plain_azith, a_azith)
+
+        plain_shelcal = score("Shelcal 500 Tablet", "Shelcal 500 Tablet 15s")
+        hd_shelcal = score("Shelcal 500 Tablet", "Shelcal HD 500 Tablet")
+        self.assertGreater(plain_shelcal, hd_shelcal)
+
+        # Glycomet-GP 2 Forte vs plain; PR/IN fallbacks remain keepable (>= 0.2) when alone
+        plain_gly = score("Glycomet-GP 2 Tablet", "Glycomet-GP 2 Tablet 15s")
+        forte_gly = score("Glycomet-GP 2 Tablet", "Glycomet Gp Forte 2 Tablet")
+        pr_gly = score("Glycomet-GP 2 Tablet", "Glycomet-GP 2 Tablet PR")
+        self.assertGreater(plain_gly, forte_gly)
+        self.assertGreater(plain_gly, pr_gly)
+        self.assertGreaterEqual(pr_gly, 0.2)
+
+        tofajak_in = score("Tofajak 5mg Tablet", "Tofajak-IN 5mg Tablet")
+        self.assertGreaterEqual(tofajak_in, 0.2)
+
+        # Packaging "in Strip" must NOT trigger the "-IN" variant penalty
+        self.assertEqual(score("Dolo 650 Tablet", "Dolo 650 Tablet in Strip"), 1.0)
+
+    def test_validate_matches_handles_slash_salt_prose_and_hyphen_brand_bypass(self):
+        syncer = object.__new__(ScrapeAndSync)
+        syncer.engine = None
+
+        # Prose suffix & slash separator in salt normalization (Dolo 650 vs PharmEasy)
+        gt = syncer._normalize_salt("paracetamol (acetaminophen) as its main")
+        pe = syncer._normalize_salt("paracetamol / acetaminophen")
+        self.assertTrue(syncer._is_salt_match(gt, pe))
+
+        # Hyphenated brand-dose & plural form tokenization (Azithral-500 Tablet 5's)
+        self.assertEqual(syncer._brand_bypass_tokens("Azithral 500 Tablet"), {"azithral", "500", "tablet"})
+        self.assertTrue(
+            syncer._brand_bypass_tokens("Azithral 500 Tablet").issubset(
+                syncer._brand_bypass_tokens("Azithral-500 Tablets 5's")
+            )
+        )
+
+        # _validate_matches keeps both inline slash-salt match and hyphenated brand-match bypass
+        matches = [
+            {
+                "platform": "pharmeasy",
+                "name": "Dolo 650mg Strip Of 15",
+                "composition": "paracetamol / acetaminophen",
+                "sale_price": 28.0,
+            },
+            {
+                "platform": "apollo",
+                "name": "Azithral-500 Tablet 5's",
+                "sale_price": 119.0,
+            },
+        ]
+        syncer._lookup_1mg_salt = AsyncMock(return_value=("ok", "paracetamol / acetaminophen", ""))
+
+        kept_dolo = asyncio.run(
+            syncer._validate_matches(
+                "Dolo 650 Tablet",
+                [matches[0]],
+                "paracetamol (acetaminophen) as its main",
+                False,
+            )
+        )
+        self.assertEqual(len(kept_dolo), 1)
+        self.assertEqual(kept_dolo[0]["platform"], "pharmeasy")
+
+        kept_azith = asyncio.run(
+            syncer._validate_matches(
+                "Azithral 500 Tablet",
+                [matches[1]],
+                "Azithromycin (500mg)",
+                False,
+            )
+        )
+        self.assertEqual(len(kept_azith), 1)
+        self.assertEqual(kept_azith[0]["platform"], "apollo")
+        syncer._lookup_1mg_salt.assert_not_awaited()
+
+    def test_numeric_dose_equality_and_unitless_wrong_dose_rejection(self):
+        self.assertGreaterEqual(score("Pangraf 1mg Capsule", "Pangraf 1.0 Capsule 10"), 0.8)
+        self.assertLess(score("Pangraf 1mg Capsule", "Pangraf 0.5 Capsule 10's"), 0.2)
+        self.assertGreaterEqual(score("Asthalin 200mcg Rotacaps", "ASTHAlin Rotacaps"), 0.2)
+
+    def test_single_unit_pack_of_n_allowed_and_incompatible_delivery_forms_rejected(self):
+        self.assertGreaterEqual(
+            score("Foracort 0.5mg Respules", "Foracort 0.5Mg 2Ml Pack Of 5 Respules"),
+            0.8,
+        )
+        self.assertLess(score("Foracort 0.5mg Respules", "Foracort 0.5Mg Pack Of 2 Bottles"), 0.3)
+        self.assertLess(score("Asthalin Rotacaps 200mcg", "Asthalin Inhaler"), 0.2)
+        self.assertLess(score("Pangraf 1mg Capsule", "Pangraf Ointment"), 0.2)
+        self.assertLess(score("Dolo 650 Tablet", "Dolo 650 Capsule"), 0.2)
+        self.assertLess(score("Dolo 650 Tablet", "Dolo 650 Syrup"), 0.2)
+        self.assertLess(score("Dolo 650 Tablet", "Dolo 650 Injection"), 0.2)
+        self.assertGreaterEqual(score("Vigamox 0.5% Eye Drops", "Vigamox 0.5% Ophthalmic Solution"), 0.5)
+
+    def test_packaging_in_count_unit_ignored_while_variant_in_flagged(self):
+        self.assertEqual(score("Dolo 650 Tablet", "Dolo 650 Tablet in 15s Strip"), 1.0)
+        self.assertEqual(score("Clexane 40mg Injection", "Clexane 40mg Injection in 50ml Vial"), 1.0)
+        self.assertEqual(score("Pan Syrup", "Pan Syrup in 10ml Bottle"), 0.7)
+        self.assertEqual(score("Dolo 650 Tablet", "Dolo 650 Tablet in blister pack"), 1.0)
+        self.assertEqual(score("Tofajak 5mg Tablet", "Tofajak-IN 5mg Tablet"), 0.82)
+
+    def test_normalize_salt_iu_and_validate_matches_blocks_disjoint_dose_bypass(self):
+        syncer = object.__new__(ScrapeAndSync)
+        syncer.engine = None
+        self.assertEqual(syncer._normalize_salt("Insulin Glargine (100IU)"), "insulin glargine")
+
+        kept = asyncio.run(
+            syncer._validate_matches(
+                "Pangraf 1mg Capsule",
+                [{"platform": "apollo", "name": "Pangraf 0.5 Capsule 10's", "sale_price": 120.0}],
+                "Tacrolimus (1mg)",
+                False,
+            )
+        )
+        self.assertEqual(kept, [])
+
+    def test_unitless_1mg_capsule_and_trailing_form_count_and_pen_injection(self):
+        # Must NOT strip "1 Capsule" out of unitless 1mg product names
+        self.assertGreaterEqual(score("Pangraf 1mg Capsule", "Pangraf 1 Capsule"), 0.9)
+        self.assertGreaterEqual(score("Pangraf 1mg Capsule", "Pangraf 1 Capsule 10's"), 0.9)
+
+        # Singular/plural form stems + Truemeds trailing form count ("Asthalin Rotacaps 60")
+        self.assertGreaterEqual(score("Asthalin Rotacaps 200mcg", "ASTHALIN Rotacap 60's"), 0.2)
+        self.assertGreaterEqual(score("Asthalin Rotacaps 200mcg", "Asthalin Rotacaps 60"), 0.2)
+
+        # Pen vs Injection fallback stays >= 0.5 while Disposable Pen strictly wins at 1.0
+        pen_score = score(
+            "Lantus Solostar 100IU/ml Pen",
+            "Lantus Solostar 100IU/ml Disposable Pen 3Ml",
+        )
+        inj_score = score(
+            "Lantus Solostar 100IU/ml Pen",
+            "Lantus Solostar 100IU/ml Injection 3 ml",
+        )
+        self.assertEqual(pen_score, 1.0)
+        self.assertGreaterEqual(inj_score, 0.5)
+        self.assertLess(inj_score, pen_score)
+
+    def test_validate_matches_combo_sum_exemption_for_brand_bypass(self):
+        syncer = object.__new__(ScrapeAndSync)
+        syncer.engine = None
+        syncer._lookup_1mg_salt = AsyncMock(return_value=("empty", "", ""))
+        kept = asyncio.run(
+            syncer._validate_matches(
+                "Augmentin 625 Duo Tablet",
+                [{"platform": "1mg", "name": "Augmentin 500mg/125mg Duo Tablet", "sale_price": 190.0}],
+                "Amoxycillin (500mg) + Clavulanic Acid (125mg)",
+                False,
+            )
+        )
+        self.assertEqual(len(kept), 1)
+        syncer._lookup_1mg_salt.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

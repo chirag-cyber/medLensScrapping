@@ -24,14 +24,21 @@ _PACK_COUNT_RE = re.compile(
 
 # When stripping pack descriptors before dosage extraction, keep volume/weight tokens
 # (30gm, 100ml) so queries like "canesten cream 30gm" still match "Tube Of 30Gm Cream".
+# Do NOT strip "1 tablet/capsule" here so 1mg drugs written without "mg" (e.g. "Pangraf 1 Capsule") keep "1".
 _PACK_DOSE_STRIP_RE = re.compile(
     r'(?:strip|pack|box|bottle|tube|jar|vial|ampoule|sachet|blister)s?\s+of\s+'
     r'\d+(?:\.\d+)?(?!\s*(?:mg|mcg|ml|l|gm|g)\b)'
     r'(?:\s*(?:tablets?|tabs?|capsules?|caps?|sachets?|vials?|ampoules?|units?|powder))?\b'
     r'|(\d+)\s*(?:strip|strips)\b'
     r"|(\d+)'s\b"
-    r'|(\d+)s\b'
-    r'|\b1\s+(?:tablet|tab|capsule|cap)\b',
+    r'|(\d+)s\b',
+    re.IGNORECASE,
+)
+
+# Strip trailing pack counts positioned after a form word (e.g. Truemeds "Asthalin Rotacaps 60")
+# without touching leading strengths ("Cabgolin 0.5 Tablet").
+_TRAILING_FORM_COUNT_RE = re.compile(
+    r'(\b(?:tablet|tab|capsule|cap|rotacap|respule|sachet|vial|inhaler|syringe|pen)s?)\s+\d+$',
     re.IGNORECASE,
 )
 
@@ -41,10 +48,57 @@ _BRAND_FILLER_WORDS = frozenset({
     'box', 'bottle', 'tube', 'jar', 'blister', 'ampoule', 'ampoules',
     'sachet', 'sachets', 'powder', 'tablet', 'tablets', 'tab', 'tabs',
     'capsule', 'capsules', 'cap', 'caps', 'unit', 'units',
+    'rotacap', 'rotacaps', 'respule', 'respules', 'inhaler', 'inhalers',
+    'syringe', 'syringes', 'pen', 'pens', 'cartridge', 'cartridges',
 })
 
+# Formulation/audience variant modifiers that differentiate distinct SKUs when
+# omitted from the query (e.g. "Montair LC Kid" vs plain "Montair LC",
+# "Glycomet-GP 2 Forte" vs plain "Glycomet-GP 2", "Shelcal HD" vs "Shelcal 500").
+_VARIANT_MODIFIERS = frozenset({
+    'kid', 'kids', 'forte', 'hd', 'star', 'si', 'in', 'a',
+    'sr', 'pr', 'cr', 'xl', 'dt', 'junior', 'paed', 'ds', 'plus', 'h', 'd',
+})
+
+_PACKAGING_IN_RE = re.compile(
+    r'(?:^|\s)in\s+(?:'
+    r'a|an|the|'
+    r'\d+(?:\.\d+)?\s*(?:ml|l|gm|g|\'?s|s)(?:\s+(?:of|strip|strips|bottle|bottles|tube|tubes|box|vial|vials|pack|packs|blister|jar|sachet|tablet|tablets|capsule|capsules)s?)?\b|'
+    r'\d+(?:\.\d+)?\s+(?:of|strip|strips|bottle|bottles|tube|tubes|box|vial|vials|pack|packs|blister|jar|sachet|tablet|tablets|capsule|capsules)\b|'
+    r'(?:strip|bottle|tube|box|vial|dry|pack|blister|jar|sachet)s?\b'
+    r')',
+    re.IGNORECASE,
+)
+
+_SLASH_UNIT_RE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*(mg|ml|gm|mcg|iu|g|%)',
+    re.IGNORECASE,
+)
+
+
+def _propagate_slash_units(text: str) -> str:
+    """Propagate trailing unit in slash pairs (e.g. '49/51mg' -> '49mg/51mg') without altering '2/1000'."""
+    for _ in range(3):
+        updated = _SLASH_UNIT_RE.sub(r'\1\3/\2\3', text)
+        if updated == text:
+            break
+        text = updated
+    return text
+
+
+def _extract_variant_modifiers(text: str) -> Set[str]:
+    """Extract formulation/audience variant tokens from a medicine title, ignoring packaging 'in strip' etc."""
+    cleaned = _PACKAGING_IN_RE.sub(' ', (text or '').lower())
+    tokens = re.findall(r'[a-z]+', cleaned)
+    return {t for t in tokens if t in _VARIANT_MODIFIERS}
+
+_SINGLE_UNIT_PACK_FORMS = (
+    r'tablets?|tabs?|capsules?|caps?|respules?|rotacaps?|sachets?|ampoules?|'
+    r'suppositor(?:y|ies)|lozenges?|pessar(?:y|ies)|patch(?:es)?|vials?|syringes?|pens?'
+)
+
 _COMBO_PACK_RE = re.compile(
-    r'\b(?:combo\s+pack|combo\s+of|pack\s+of\s+\d+|buy\s+\d+\s+get)\b',
+    rf'\b(?:combo\s+pack|combo\s+of|pack\s+of\s+\d+(?!\s+(?:{_SINGLE_UNIT_PACK_FORMS})\b)|buy\s+\d+\s+get)\b',
     re.IGNORECASE,
 )
 
@@ -119,8 +173,12 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
     # --- Step 1: Extract components from query & result ---
     # Strip explicit count-pack phrases before extracting strengths so e.g.
     # "Strip of 10 Tablets" does not pollute dosage tokens with "10", while keeping "30gm"/"100ml".
-    query_for_dose = _PACK_DOSE_STRIP_RE.sub(' ', query_lower)
-    name_for_dose = _PACK_DOSE_STRIP_RE.sub(' ', name_lower)
+    query_for_dose = _propagate_slash_units(
+        _TRAILING_FORM_COUNT_RE.sub(r'\1', _PACK_DOSE_STRIP_RE.sub(' ', query_lower))
+    )
+    name_for_dose = _propagate_slash_units(
+        _TRAILING_FORM_COUNT_RE.sub(r'\1', _PACK_DOSE_STRIP_RE.sub(' ', name_lower))
+    )
 
     dosage_pattern = re.compile(r'(\d+\.?\d*)\s*(mg|ml|gm|mcg|iu|g|%)?', re.IGNORECASE)
     query_dosages = dosage_pattern.findall(query_for_dose)
@@ -152,6 +210,10 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
                 found_word = bool(re.search(rf'(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])', name_lower))
             else:
                 found_word = word in name_lower
+                if not found_word and word.endswith('s') and len(word) > 4:
+                    found_word = word[:-1] in name_lower
+                elif not found_word and len(word) > 3:
+                    found_word = f"{word}s" in name_lower
             if found_word:
                 score += 0.2
             elif word not in _BRAND_FILLER_WORDS:
@@ -170,12 +232,18 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
 
     # --- Step 3: Multi-dosage match (checks ALL strengths in query & rejects extra combo strengths) ---
     if query_dosages:
+        def _dose_equal(a: str, b: str) -> bool:
+            try:
+                return abs(float(a) - float(b)) < 1e-6
+            except ValueError:
+                return a == b
+
         matched_doses = 0
         for q_val, q_unit in query_dosages:
             q_u = (q_unit or '').lower()
             found_this = False
             for rd_val, rd_unit in result_dosages:
-                if rd_val == q_val:
+                if _dose_equal(rd_val, q_val):
                     r_u = (rd_unit or '').lower()
                     if q_u and r_u and q_u != r_u:
                         continue
@@ -193,21 +261,31 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
             score -= 0.5
 
         # Penalize extra unmatched active pharmaceutical strengths in result
-        # (e.g. query "Pan 40" vs combo "Jusgo Pan 75 mg/40 mg Tablet").
-        query_val_set = {qv for qv, _ in query_dosages}
+        # (e.g. query "Pan 40" vs combo "Jusgo Pan 75 mg/40 mg Tablet"), OR when
+        # none of the query's strengths matched yet the result specifies an
+        # explicit numeric strength (e.g. "Pangraf 0.5 Capsule" for "Pangraf 1mg").
+        query_val_list = [qv for qv, _ in query_dosages]
         unmatched_active_vals = []
+        has_wrong_strength_on_zero_match = False
         for rd_val, rd_unit in result_dosages:
-            if rd_unit and rd_unit.lower() in ('mg', 'mcg', 'iu') and rd_val not in query_val_set:
-                try:
-                    unmatched_active_vals.append(float(rd_val))
-                except ValueError:
-                    pass
+            ru_low = (rd_unit or '').lower()
+            is_matched_val = any(_dose_equal(rd_val, qv) for qv in query_val_list)
+            if not is_matched_val:
+                if ru_low in ('mg', 'mcg', 'iu'):
+                    try:
+                        unmatched_active_vals.append(float(rd_val))
+                    except ValueError:
+                        pass
+                if matched_doses == 0 and ru_low in ('', 'mg', 'mcg', 'iu'):
+                    has_wrong_strength_on_zero_match = True
+
+        extra_strength_penalized = False
         if unmatched_active_vals:
-            # Allow antibiotic total-strength combos like 625 == 500mg + 125mg
+            # Allow antibiotic total-strength combos like 625 == 500mg + 125mg or 100 == 49+51mg
             explained_by_sum = False
             if len(unmatched_active_vals) >= 2:
                 total_unmatched = sum(unmatched_active_vals)
-                for qv in query_val_set:
+                for qv in query_val_list:
                     try:
                         if abs(float(qv) - total_unmatched) < 1e-6:
                             explained_by_sum = True
@@ -215,10 +293,36 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
                     except ValueError:
                         pass
             if not explained_by_sum:
-                score -= 0.95
+                score -= 1.15
+                extra_strength_penalized = True
+
+        if not extra_strength_penalized and matched_doses == 0 and has_wrong_strength_on_zero_match:
+            score -= 1.15
 
     # --- Step 4: Form mismatch & unintended combo-pack penalty ---
-    query_forms = ('tablet', 'tab', 'capsule', 'cap', 'syrup', 'injection', 'inj', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray')
+    query_forms = (
+        'tablet', 'tab', 'capsule', 'cap', 'rotacap', 'respule', 'inhaler',
+        'syrup', 'injection', 'inj', 'syringe', 'pen', 'vial',
+        'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray',
+    )
+    form_family = {
+        'tablet': 'tablet', 'tab': 'tablet',
+        'capsule': 'capsule', 'cap': 'capsule',
+        'rotacap': 'rotacap',
+        'respule': 'respule',
+        'inhaler': 'inhaler',
+        'injection': 'injection', 'inj': 'injection', 'vial': 'injection', 'syringe': 'injection',
+        'pen': 'pen',
+        'syrup': 'syrup',
+        'suspension': 'suspension',
+        'drops': 'drops',
+        'solution': 'solution',
+        'cream': 'cream',
+        'gel': 'gel',
+        'ointment': 'ointment',
+        'powder': 'powder',
+        'spray': 'spray',
+    }
     query_form = None
     result_form = None
 
@@ -227,21 +331,36 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
             query_form = form
             break
 
+    q_fam = form_family.get(query_form) if query_form else None
+
     if query_form and re.search(rf'\b{re.escape(query_form)}s?\b', combined_result):
         result_form = query_form
     else:
         for form in query_forms:
             if re.search(rf'\b{re.escape(form)}s?\b', combined_result):
-                result_form = form
-                break
+                if q_fam and form_family.get(form) == q_fam:
+                    result_form = form
+                    break
+                if result_form is None:
+                    result_form = form
 
-    injection_forms = {'injection', 'inj', 'vial'}
+    r_fam = form_family.get(result_form) if result_form else None
+    injection_forms = {'injection', 'inj', 'vial', 'syringe', 'pen'}
+    compatible_pairs = {frozenset({'drops', 'solution'})}
+    mild_compatible_pairs = {frozenset({'pen', 'injection'})}
+    mild_form_penalty = 0.0
 
-    if result_form in injection_forms and query_form not in injection_forms:
+    if q_fam and r_fam and q_fam != r_fam:
+        pair = frozenset({q_fam, r_fam})
+        if pair in mild_compatible_pairs:
+            mild_form_penalty = 0.25
+        elif pair not in compatible_pairs:
+            score -= 0.95
+    elif result_form in injection_forms and query_form not in injection_forms:
         score -= 0.6
-
-    if result_form in {'syrup', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray'} and query_form != result_form:
-        score -= 0.3
+    elif result_form in {'syrup', 'drops', 'cream', 'gel', 'ointment', 'suspension', 'solution', 'powder', 'spray'} and query_form != result_form:
+        if not (q_fam and r_fam and frozenset({q_fam, r_fam}) in (compatible_pairs | mild_compatible_pairs)):
+            score -= 0.3
 
     if _COMBO_PACK_RE.search(combined_result) and not any(tok in query_lower for tok in ('combo', 'kit', '&', '+')):
         score -= 0.95
@@ -267,7 +386,20 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
         if r_u == 'count' and abs(r_qty - 1.0) < 1e-6 and re.search(r'\b1\s*(?:tablet|tab|capsule|cap)\b', combined_result):
             score -= 0.1
 
-    return round(max(0.0, min(1.0, score)), 4)
+    clamped = max(0.0, min(1.0, score))
+    if mild_form_penalty and clamped > 0.0:
+        clamped = max(0.0, clamped - mild_form_penalty)
+
+    # --- Step 6: Unrequested variant modifier tie-breaker ---
+    # Applied after upper clamp so plain SKUs (1.00) strictly beat variants like
+    # "Montair Lc Kid", "Azithral Si", "Glycomet Gp Forte", "Shelcal HD", even when
+    # base brand+dose hits push raw score > 1.0, while single-option SKUs such as
+    # "Glycomet-GP 2 Tablet PR" or "Tofajak-IN" remain above the 0.2 keep cutoff.
+    unrequested_mods = _extract_variant_modifiers(name_lower) - _extract_variant_modifiers(query_lower)
+    if unrequested_mods and clamped > 0.0:
+        clamped = max(0.0, clamped - 0.18)
+
+    return round(clamped, 4)
 
 
 def pick_best_per_platform(query: str, results: List[Dict]) -> List[Dict]:

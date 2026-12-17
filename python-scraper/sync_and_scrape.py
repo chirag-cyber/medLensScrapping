@@ -126,12 +126,25 @@ class ScrapeAndSync:
         """Extract primary salt name without dosages for fuzzy matching."""
         if not salt_string:
             return ""
-        # Remove numbers, mg, ml, gm, etc.
+        # Remove numbers, mg, ml, gm, etc. and trailing DB prose markers
         clean = re.sub(r'\d+\.?\d*\s*(mg|ml|gm|mcg|g|%)', '', salt_string, flags=re.IGNORECASE)
-        # Remove parentheses and split by common separators
-        clean = clean.replace('(', '').replace(')', '').replace('+', ',').replace(' and ', ',')
+        clean = re.sub(r'\b(?:as\s+its\s+main|as\s+main)\b', '', clean, flags=re.IGNORECASE)
+        # Remove parentheses and split by common separators (including '/')
+        clean = clean.replace('(', '').replace(')', '').replace('+', ',').replace('/', ',').replace(' and ', ',')
         words = [w.strip().lower() for w in clean.split(',') if len(w.strip()) > 3]
         return " ".join(sorted(words))
+
+    def _brand_bypass_tokens(self, text: str) -> set:
+        """Tokenize brand/form words for Brand-match bypass (normalizing hyphens and plural forms)."""
+        cleaned = re.sub(r'[-–—/]+', ' ', text or '')
+        norm = self._normalize_salt(cleaned)
+        tokens = set()
+        for tok in norm.split():
+            if tok.endswith('s') and len(tok) > 4:
+                tokens.add(tok[:-1])
+            else:
+                tokens.add(tok)
+        return tokens
 
     @staticmethod
     def _sanitize_prices(matches: list) -> list:
@@ -243,7 +256,7 @@ class ScrapeAndSync:
         """Filter matches by checking brand name similarity OR salt composition match."""
         valid_matches = []
         normalized_ground_truth = self._normalize_salt(ground_truth_salt)
-        query_words = set(self._normalize_salt(query).split())
+        query_words = self._brand_bypass_tokens(query)
 
         dead_fn = getattr(getattr(self, "engine", None), "dead_platforms", None)
         onemg_unavailable = "1mg" in dead_fn() if callable(dead_fn) else False
@@ -254,7 +267,7 @@ class ScrapeAndSync:
 
             # Fast-path: If the candidate's name heavily overlaps with our original query,
             # we assume it's a direct brand match and bypass the expensive 1mg salt lookup.
-            cand_words = set(self._normalize_salt(price_name).split())
+            cand_words = self._brand_bypass_tokens(price_name)
             if query_words and cand_words:
                 overlap = len(query_words.intersection(cand_words)) / len(query_words)
                 if overlap >= 0.75:

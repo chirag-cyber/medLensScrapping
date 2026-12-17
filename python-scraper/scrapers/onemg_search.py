@@ -1,13 +1,22 @@
 import asyncio
 import logging
 import re
-from typing import List, Dict
+from typing import List, Dict, Optional
 from urllib.parse import urlparse, parse_qs
 from scrapers.playwright_base import PlaywrightBaseScraper
 from scrapers.config import SCRAPER_CONFIG
 from scrapers.interface import PharmacyScraper, text_in_stock, clean_image_url
 
 logger = logging.getLogger(__name__)
+
+_FORM_WORDS = frozenset({
+    "tablet", "tablets", "tab", "tabs", "capsule", "capsules", "cap", "caps",
+    "syrup", "syp", "drops", "drop", "cream", "gel", "ointment", "lotion",
+    "injection", "inj", "vial", "powder", "solution", "soln", "suspension",
+    "susp", "spray", "sachet", "sachets", "dry", "of", "for", "in",
+    "rotacap", "rotacaps", "respule", "respules", "inhaler", "inhalers",
+    "prefilled", "syringe", "syringes", "pen", "pens", "eye", "ear", "nasal",
+})
 
 class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
     """
@@ -16,6 +25,7 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
     """
 
     BASE_URL = "https://www.1mg.com"
+    SEARCH_API_URL = "https://www.1mg.com/pwa-dweb-api/api/v4/search/all"
 
     PRODUCT_SELECTOR = (
         '[class*="VerticalProductTile-module__container"], '
@@ -172,7 +182,128 @@ class OneMgSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
         except Exception:
             return False
 
+    @staticmethod
+    def _build_query_variants(query: str) -> List[str]:
+        """Build ordered query variants: exact query first, then form/filler-stripped fallback."""
+        clean_q = " ".join((query or "").split()).strip()
+        if not clean_q:
+            return []
+        variants = [clean_q]
+        tokens = clean_q.split()
+        stripped = [t for t in tokens if t.lower().strip(".,()") not in _FORM_WORDS]
+        if len(stripped) >= 2 and " ".join(stripped).lower() != clean_q.lower():
+            variants.append(" ".join(stripped))
+        elif len(tokens) > 2:
+            no_tail = list(tokens)
+            while len(no_tail) > 2 and no_tail[-1].lower().strip(".,()") in _FORM_WORDS:
+                no_tail.pop()
+            cand = " ".join(no_tail)
+            if cand.lower() != clean_q.lower():
+                variants.append(cand)
+        return variants
+
+    @staticmethod
+    def _extract_strength_numbers(text: str) -> List[float]:
+        """Extract explicit numeric strengths after stripping pack-count phrases."""
+        cleaned = re.sub(
+            r'\b(?:strip|bottle|pack|box|tube|jar|vial|sachet|blister)s?\s+of\s+\d+(?:\.\d+)?\b',
+            ' ', (text or "").lower(),
+        )
+        cleaned = re.sub(r"\b\d+\s*'s\b|\b\d+s\b", " ", cleaned)
+        nums: List[float] = []
+        for m in re.findall(r'(?<![a-z])\d+(?:\.\d+)?', cleaned):
+            try:
+                nums.append(float(m))
+            except ValueError:
+                continue
+        return nums
+
+    @classmethod
+    def _has_brand_hit(cls, query: str, results: List[Dict]) -> bool:
+        """True when at least one parsed result matches brand (and query strength if present)."""
+        if not results:
+            return False
+        tokens = [
+            t.lower() for t in re.split(r'[\s\-/+]+', (query or ""))
+            if len(t) >= 3 and any(ch.isalpha() for ch in t) and t.lower() not in _FORM_WORDS
+        ]
+        if not tokens:
+            return True
+        brand = tokens[0]
+        brand_re = re.compile(rf'(?<![a-z0-9]){re.escape(brand)}(?![a-z0-9])')
+        query_nums = cls._extract_strength_numbers(query)
+
+        for r in results:
+            name_low = (r.get("name") or "").lower()
+            if not brand_re.search(name_low):
+                continue
+            if not query_nums:
+                return True
+            cand_text = f"{name_low} {(r.get('pack_size') or '').lower()}"
+            cand_nums = cls._extract_strength_numbers(cand_text)
+            if any(abs(qn - cn) < 1e-6 for qn in query_nums for cn in cand_nums):
+                return True
+        return False
+
+    def _fetch_search_api_http_sync(self, query: str) -> Optional[List[Dict]]:
+        """Direct HTTP call to 1mg /pwa-dweb-api/api/v4/search/all; None signals blocked/error."""
+        import requests
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"{self.BASE_URL}/",
+        }
+        params = {
+            "q": query,
+            "city": "Gurgaon",
+            "page_number": 0,
+            "per_page": 20,
+            "types": "sku,allopathy",
+            "sort": "relevance",
+            "fetch_eta": "true",
+            "is_city_serviceable": "true",
+        }
+        try:
+            resp = requests.get(self.SEARCH_API_URL, params=params, headers=headers, timeout=10)
+            if resp.status_code != 200:
+                logger.debug(f"[{self.platform_name}] HTTP API returned {resp.status_code} for {query!r}")
+                return None
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return None
+            return self.parse_search_api_payload(payload)
+        except Exception as e:
+            logger.debug(f"[{self.platform_name}] HTTP API error for {query!r}: {e}")
+            return None
+
     async def _search_once(self, query: str) -> List[Dict]:
+        variants = self._build_query_variants(query) or [query]
+        fallback_http_results: List[Dict] = []
+        http_worked = False
+
+        # Fast-path: direct 1mg search JSON API (no Chromium boot); automatically retries
+        # form-stripped variant when exact query returns trending fallback results.
+        for variant in variants:
+            api_results = await asyncio.to_thread(self._fetch_search_api_http_sync, variant)
+            if api_results is None:
+                http_worked = False
+                break
+            http_worked = True
+            if not fallback_http_results and api_results:
+                fallback_http_results = api_results
+            if self._has_brand_hit(variant, api_results):
+                logger.info(
+                    f"[{self.platform_name}] Parsed {len(api_results)} results from HTTP search API (query={variant!r})."
+                )
+                return api_results
+
+        if http_worked and fallback_http_results:
+            return fallback_http_results
+
         url = f"{self.BASE_URL}/search/all?name={query.replace(' ', '+')}"
 
         page = await self.get_page()
