@@ -2,7 +2,9 @@ name: Hot Sync (High-Priority Demand)
 
 on:
   schedule:
-    - cron: '37 2,6,10,14 * * *'
+    # 8:07 AM, 12:07 PM, 4:07 PM, and 6:07 PM IST
+    - cron: '7 8,12,16,18 * * *'
+      timezone: Asia/Kolkata
 
 permissions: {}
 

@@ -2,7 +2,9 @@ name: Discovery Scrape (Search Misses & New Catalog)
 
 on:
   schedule:
-    - cron: '47 3 * * *'
+    # 9:17 AM IST
+    - cron: '17 9 * * *'
+      timezone: Asia/Kolkata
 
 permissions: {}
 

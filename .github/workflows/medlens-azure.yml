@@ -50,6 +50,10 @@ jobs:
         if: env.GITHUB_BROWSER == 'true'
         with:
           persist-credentials: false
+      - name: Wait for the Azure relay during IST operating hours
+        if: inputs.schedule_run_id != ''
+        timeout-minutes: 100
+        run: python3 -B deploy/wait_for_medlens.py
       - name: Install GitHub Chromium
         if: env.GITHUB_BROWSER == 'true'
         run: |

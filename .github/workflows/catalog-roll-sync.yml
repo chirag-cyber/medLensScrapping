@@ -2,7 +2,9 @@ name: Catalog Roll Sync (Sharded Matrix)
 
 on:
   schedule:
-    - cron: '47 7 * * *'
+    # 1:17 PM IST
+    - cron: '17 13 * * *'
+      timezone: Asia/Kolkata
 
 permissions: {}
 

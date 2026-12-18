@@ -7,35 +7,27 @@ Scheduler**.
 
 ## GitHub Actions (current production schedule)
 
-All times below are the configured schedule; GitHub can delay scheduled jobs.
+The four schedules use `Asia/Kolkata`. GitHub can start a job later than its
+configured time.
 
-| Workflow | Schedule (IST) | Work | Sync budget / job timeout |
-|----------|----------------|------|---------------------------|
-| Daily Scrape | Daily 08:45 | Up to 250 medicines with searches in the last 7 days | 150 / 180 minutes |
-| Hot Sync | Every 4 hours, starting 05:30 | Up to 250 medicines with recent search demand | 45 / 60 minutes |
-| Catalog Roll Sync | Daily 05:30 | Four shards, up to 400 medicines each, oldest sync first | 180 / 200 minutes |
-| Discovery Scrape | Daily 07:30 | Up to 50 qualified search misses | 75 / 90 minutes |
+| Workflow | Daily schedule (IST) |
+|----------|----------------------|
+| Hot Sync | 8:07 AM, 12:07 PM, 4:07 PM, 6:07 PM |
+| Discovery Scrape | 9:17 AM |
+| Daily Scrape | 11:07 AM, 5:37 PM |
+| Catalog Roll Sync | 1:17 PM |
 
-Daily Scrape now uses `--mode hot`, rather than the legacy full-catalog loop.
-GitHub runners start with a fresh checkout, so a local checkpoint is not durable
-between runs. The queue in MongoDB preserves catalog progress across runners.
-Hot medicines become eligible again after 4 hours; successful catalog items after
-24 hours. READY records are also eligible. FAILED records still need investigation.
+Scheduled runs check the Azure relay before installing GitHub Chromium or
+starting the scrape. If the relay is unreachable, the worker checks again
+30 and 90 minutes after it started, within the same IST date. It waits until
+7:30 AM for early arrivals when the opening falls within that 90-minute budget.
+The cutoff for admitting a scheduled scrape is 10:00 PM IST, leaving time
+before the documented VM shutdown window. Each check uses a fresh GitHub
+identity token and a read-only request. Auth errors surface immediately.
 
-Queue runners claim one medicine immediately before processing it, with one shared
-browser for the run. They stop claiming when their time budget expires and finish
-the current medicine. This is a cooperative budget, not a timeout on an individual
-request or on optional dedup/LLM stages. Unclaimed work stays available for the next
-run. These limits do not guarantee a full catalog refresh every day.
-Daily and Hot Sync share a GitHub concurrency group; each catalog shard and the
-discovery workflow also prevent overlapping runs of their own type.
-
-A nonzero failed count now fails the scheduled job. Discovery marks a search miss
-SCRAPED only after the scraper confirms success; no-match and failed searches stay
-PENDING_DISCOVERY with a 24-hour retry delay. Never-attempted misses run first,
-then older attempts rotate before demand is used as a tie breaker, so permanently
-failing popular queries cannot block new searches. A zero-item queue run logs that no prices
-were refreshed rather than implying that the catalog was synced.
+Once a scrape starts, the workflow reports its result. The availability retry
+only covers startup, so a dropped connection after a trigger cannot start
+a second scrape. Manual runs skip the scheduled availability wait.
 
 ### Atlas storage failures
 
