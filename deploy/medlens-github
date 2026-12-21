@@ -2,12 +2,20 @@
 set -euo pipefail
 
 case "${1:-}" in
-  proof|hot|daily|discovery|catalogue) job=$1 ;;
+  proof|hot|daily|discovery|catalogue|vendor-salt) job=$1 ;;
   *) exit 64 ;;
 esac
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unit="medlens@$job.service"
+if [[ $job == vendor-salt ]]; then
+  load_state=$(systemctl show "$unit" -p LoadState --value)
+  start_command=$(systemctl show "$unit" -p ExecStart --value)
+  if [[ $load_state != loaded || $start_command != *"--mode vendor-salt"* || $start_command != *"--http-only"* ]]; then
+    printf 'Vendor salt VM unit is missing or not configured for HTTP-only lookup.\n' >&2
+    exit 1
+  fi
+fi
 exec 9>"/run/lock/medlens-github-$job.lock"
 if ! flock -n 9; then
   printf 'MedLens %s already has a GitHub trigger in progress.\n' "$job"
@@ -43,6 +51,9 @@ report=$(journalctl -u "$unit" --since "@$started" --no-pager -o cat | awk '
     sub(/^[0-9,: .-]+ - INFO - /, ""); print
   }
   $0 ~ /^[0-9,: .-]+ - INFO - Discovered [0-9]+ pending qualified misses to scrape\.$/ {
+    sub(/^[0-9,: .-]+ - INFO - /, ""); print
+  }
+  $0 ~ /^[0-9,: .-]+ - INFO - Vendor-salt sync finished: \{.*\}$/ {
     sub(/^[0-9,: .-]+ - INFO - /, ""); print
   }
   $0 ~ /^[0-9,: .-]+ - INFO - Scheduled run END — (OK|OK-BUT-DRIFT|FAILED) in [0-9]+\.[0-9]+s$/ {

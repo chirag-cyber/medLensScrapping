@@ -236,3 +236,26 @@ new instance**" as a belt-and-suspenders complement to the built-in lock.
 | `.scheduler.lock` | Overlap guard (pid inside; auto-reclaimed if stale) |
 | `.sync-state-python.json` | Frozen medicine-id list for the current cycle |
 | `.sync-cursor.json` | Moving checkpoint pointer (`current_index`, `completed`) |
+
+
+## Vendor salt queue rollout
+
+Install the updated trigger and relay scripts using the existing VM deployment procedure.
+Create a drop-in for `medlens@vendor-salt.service` using the same user, environment file,
+working directory and Python interpreter as the existing MedLens worker unit. Override
+only `ExecStart`; run `scheduled_runner.py --mode vendor-salt --http-only --limit 20
+--max-runtime-minutes 25` with that interpreter and absolute script path.
+
+Before enabling the schedule, verify the service with `systemctl show
+medlens@vendor-salt.service -p LoadState -p ExecStart`, run the worker in
+`--dry-run --http-only` mode against MEDSAVE, then run one supervised limited job.
+Enable VendorPortal `VENDOR_SALT_PUBLICATION_ENABLED=true` in staging. Confirm the unique queue index, fresh independent composition evidence, and
+`vendor_published_at` after VendorPortal's background publication. Confirm a failed
+lookup does not prevent purchase stock posting. Only then set the scraper repository
+variable `MEDLENS_VENDOR_SALT_ENABLED=true` to activate the new schedule. Existing schedules
+use their existing flags.
+
+A worker claim expires after 15 minutes; each item has a bounded timeout and at
+most five attempts. For an explicitly reviewed terminal identity, run
+`vendor_salt_worker.py --retry-identity 'canonical identity'` using the same environment.
+This resets only that terminal item. Do not reset active claims or mass-update salts.

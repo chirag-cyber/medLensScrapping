@@ -1,0 +1,570 @@
+"""Offline unit tests for tightened _salt_is_molecular, sync_and_scrape helpers, and vendor_salt_worker."""
+
+import asyncio
+import os
+import sys
+import types
+import unittest
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from bson.objectid import ObjectId
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from medicine_identity import _normalize_salt_key, _salt_is_molecular
+from sync_and_scrape import ScrapeAndSync
+import vendor_salt_worker
+
+
+class _Collection:
+    def __init__(self, docs=None):
+        self.docs = list(docs or [])
+
+    def create_index(self, field, unique=False):
+        if unique:
+            values = [doc.get(field) for doc in self.docs]
+            if len(set(values)) != len(values):
+                raise ValueError("duplicate queue identities")
+
+    def find(self, query=None):
+        return _Cursor(self._filter(query or {}))
+
+    def find_one(self, query=None):
+        matches = self._filter(query or {})
+        return matches[0] if matches else None
+
+    def find_one_and_update(self, query, update, sort=None, return_document=None):
+        matches = self._filter(query)
+        if not matches:
+            return None
+        if sort:
+            for field, direction in reversed(sort):
+                matches.sort(
+                    key=lambda d: (d.get(field) is None, d.get(field) or 0),
+                    reverse=(direction < 0),
+                )
+        doc = matches[0]
+        for k, v in (update.get("$set") or {}).items():
+            doc[k] = v
+        for k, v in (update.get("$inc") or {}).items():
+            doc[k] = (doc.get(k) or 0) + v
+        return dict(doc)
+
+    def update_one(self, query, update, upsert=False):
+        doc = self.find_one(query)
+        if not doc:
+            return
+        for k, v in (update.get("$set") or {}).items():
+            doc[k] = v
+
+    def _filter(self, query):
+        out = []
+        for doc in self.docs:
+            if self._matches(doc, query):
+                out.append(doc)
+        return out
+
+    def _matches(self, doc, query):
+        for k, v in query.items():
+            if k == "$and":
+                if not all(self._matches(doc, sub) for sub in v):
+                    return False
+                continue
+            if k == "$or":
+                if not any(self._matches(doc, sub) for sub in v):
+                    return False
+                continue
+            val = doc.get(k)
+            if isinstance(v, dict):
+                if "$exists" in v:
+                    exists = k in doc
+                    if exists != v["$exists"]:
+                        return False
+                if "$lt" in v and not (val is not None and val < v["$lt"]):
+                    return False
+                if "$lte" in v and not (val is not None and val <= v["$lte"]):
+                    return False
+                if "$regex" in v:
+                    import re
+
+                    flags = re.IGNORECASE if "i" in v.get("$options", "") else 0
+                    if not isinstance(val, str) or not re.search(v["$regex"], val, flags):
+                        return False
+            else:
+                if val != v:
+                    return False
+        return True
+
+
+class _Cursor(list):
+    def sort(self, spec):
+        items = list(self)
+        for field, direction in reversed(spec):
+            items.sort(
+                key=lambda d: (d.get(field) is None, d.get(field) or 0),
+                reverse=(direction < 0),
+            )
+        return _Cursor(items)
+
+    def limit(self, n):
+        return _Cursor(self[:n])
+
+
+class _FakeDb:
+    def __init__(self, queue_docs=None, med_docs=None):
+        self.cols = {
+            "vendor_salt_queue": _Collection(queue_docs),
+            "medicines": _Collection(med_docs),
+            "prices": _Collection([]),
+            "price_history": _Collection([]),
+        }
+
+    def get_collection(self, name):
+        return self.cols[name]
+
+
+class TestSaltMolecularGuard(unittest.TestCase):
+    def test_rejects_english_prose_fragments(self):
+        for bad in (
+            "is known to affect the",
+            "rifaximin is used to treat",
+            "may cause drowsiness",
+            "this medicine helps relieve",
+            "a combination of active",
+        ):
+            self.assertFalse(_salt_is_molecular(bad), msg=f"Should reject {bad!r}")
+            self.assertFalse(
+                vendor_salt_worker.is_valid_resolved_salt(bad),
+                msg=f"Worker should reject {bad!r}",
+            )
+
+    def test_allows_legitimate_multiword_and_vitamin_salts(self):
+        for good in (
+            "calcium carbonate",
+            "sodium para aminosalicylate",
+            "ferric ammonium citrate",
+            "ergotamine caffeine",
+            "paracetamol",
+            "rifaximin",
+            "vitamin d3",
+            "vitamin a",
+        ):
+            self.assertTrue(_salt_is_molecular(good), msg=f"Should accept {good!r}")
+            self.assertTrue(
+                vendor_salt_worker.is_valid_resolved_salt(good),
+                msg=f"Worker should accept {good!r}",
+            )
+
+        self.assertTrue(
+            vendor_salt_worker.is_valid_resolved_salt("Rifaximin (400mg)")
+        )
+        self.assertTrue(
+            vendor_salt_worker.is_valid_resolved_salt("Vitamin D3 (60000 IU)")
+        )
+        self.assertTrue(
+            _salt_is_molecular(_normalize_salt_key("Sodium Para-aminosalicylate"))
+        )
+
+
+class TestSyncAndScrapeHelpers(unittest.TestCase):
+    def test_inline_composition_accepts_pharmeasy_and_medplus_but_rejects_prose(self):
+        syncer = object.__new__(ScrapeAndSync)
+        # Stub detail_scraper only when bs4 isn't installed in lightweight env
+        fake_detail = types.SimpleNamespace(
+            _sanitize_composition=lambda comp: (
+                comp.strip()
+                if comp and _salt_is_molecular(_normalize_salt_key(comp)) and _salt_is_molecular(comp)
+                else ""
+            )
+        )
+        with patch.dict(sys.modules, {"detail_scraper": fake_detail}):
+            picked = syncer._pick_valid_inline_composition([
+                {"platform": "truemeds", "composition": "is known to affect the"},
+                {"platform": "pharmeasy", "composition": "Rifaximin"},
+                {"platform": "medplus", "composition": "Paracetamol"},
+            ])
+            self.assertEqual(picked, "Rifaximin")
+
+            picked_medplus = syncer._pick_valid_inline_composition([
+                {"platform": "medplus", "composition": "Calcium Carbonate"},
+            ])
+            self.assertEqual(picked_medplus, "Calcium Carbonate")
+
+    def test_resolve_pack_size_prefers_clinical_then_priority_platform(self):
+        self.assertEqual(
+            ScrapeAndSync._resolve_pack_size(
+                {"pack_size": "Strip of 10 Tablets"},
+                [{"platform": "pharmeasy", "pack_size": "15 tablets"}],
+            ),
+            "Strip of 10 Tablets",
+        )
+        self.assertEqual(
+            ScrapeAndSync._resolve_pack_size(
+                {},
+                [
+                    {"platform": "netmeds", "pack_size": "10s"},
+                    {"platform": "pharmeasy", "pack_size": "Strip of 10 Tablets"},
+                ],
+            ),
+            "Strip of 10 Tablets",
+        )
+
+
+class TestVendorSaltWorker(unittest.TestCase):
+    def test_claims_highest_hit_count_resolves_clean_salt_and_pack_size(self):
+        now = datetime.utcnow()
+        med_id = ObjectId()
+        queue_docs = [
+            {
+                "_id": ObjectId(),
+                "identity_key": "dolo 650",
+                "raw_query": "dolo 650",
+                "original_name": "DOLO 650 15",
+                "status": "PENDING",
+                "hit_count": 1,
+                "attempts": 0,
+                "updated_at": now - timedelta(minutes=10),
+            },
+            {
+                "_id": ObjectId(),
+                "identity_key": "rifagut 400",
+                "raw_query": "rifagut 400",
+                "original_name": "RIFAGUT 400 10",
+                "status": "PENDING",
+                "hit_count": 8,
+                "attempts": 0,
+                "updated_at": now,
+            },
+        ]
+        med_docs = [
+            {
+                "_id": med_id,
+                "name": "rifagut 400",
+                "normalized_name": "rifagut 400",
+                "salt": "Rifaximin (400mg)",
+                "dosage_form": "Tablet",
+                "pack_size": "Strip of 10 Tablets",
+                "prescription_status": "Prescription Required",
+                "manufacturer": "Sun Pharmaceutical",
+            }
+        ]
+        fake_db = _FakeDb(queue_docs=queue_docs, med_docs=med_docs)
+
+        syncer = MagicMock()
+        syncer.engine = MagicMock()
+        syncer.engine.shutdown_async = AsyncMock()
+        async def scrape(*args, **kwargs):
+            med_docs[0].update(salt_verified=True, salt_evidence_sources=["1mg", "pharmeasy"], salt_evidence_salt=med_docs[0]["salt"], salt_evidence_checked_at=datetime.utcnow())
+            return True
+        syncer._process_medicine = AsyncMock(side_effect=scrape)
+
+        stats = asyncio.run(
+            vendor_salt_worker.process_vendor_salt_queue_async(
+                fake_db,
+                syncer,
+                limit=1,
+                dry_run=False,
+            )
+        )
+
+        self.assertEqual(stats["claimed"], 1)
+        self.assertEqual(stats["resolved"], 1)
+        syncer._process_medicine.assert_awaited_once_with(
+            "rifagut 400",
+            existing_med_id=None,
+            force_clinical=True,
+            allow_substitute_discovery=False,
+            verify_dropped_substitutes=False,
+            expand_substitutes=False,
+            require_vendor_consensus=True,
+        )
+        rifagut_item = queue_docs[1]
+        self.assertEqual(rifagut_item["status"], "RESOLVED")
+        self.assertEqual(rifagut_item["medsave_id"], str(med_id))
+        self.assertEqual(rifagut_item["resolved_salt"], "Rifaximin (400mg)")
+        self.assertEqual(rifagut_item["pack_size"], "Strip of 10 Tablets")
+        self.assertEqual(rifagut_item["dosage_form"], "Tablet")
+        self.assertEqual(queue_docs[0]["status"], "PENDING")
+
+    def test_rejects_prose_salt_and_marks_not_found_after_max_attempts(self):
+        now = datetime.utcnow()
+        queue_docs = [
+            {
+                "_id": ObjectId(),
+                "identity_key": "rifagut 550",
+                "raw_query": "rifagut 550",
+                "original_name": "RIFAGUT 550",
+                "status": "PENDING",
+                "hit_count": 3,
+                "attempts": 4,  # 5th attempt -> NOT_FOUND
+                "updated_at": now,
+            }
+        ]
+        med_docs = [
+            {
+                "_id": ObjectId(),
+                "name": "rifagut 550",
+                "normalized_name": "rifagut 550",
+                "salt": "is known to affect the",
+            }
+        ]
+        fake_db = _FakeDb(queue_docs=queue_docs, med_docs=med_docs)
+        syncer = MagicMock()
+        syncer.engine = MagicMock()
+        syncer.engine.shutdown_async = AsyncMock()
+        syncer._process_medicine = AsyncMock(return_value=True)
+
+        stats = asyncio.run(
+            vendor_salt_worker.process_vendor_salt_queue_async(
+                fake_db,
+                syncer,
+                limit=5,
+                dry_run=False,
+            )
+        )
+
+        self.assertEqual(stats["not_found"], 1)
+        self.assertEqual(queue_docs[0]["status"], "NOT_FOUND")
+        self.assertEqual(queue_docs[0]["attempts"], 5)
+
+    def test_reclaim_stale_claim_but_not_active_worker(self):
+        now = datetime.utcnow()
+        active = {"_id": ObjectId(), "identity_key": "active", "status": "PROCESSING", "attempts": 1, "claimed_at": now, "hit_count": 99}
+        stale = {"_id": ObjectId(), "identity_key": "stale", "status": "PROCESSING", "attempts": 1,
+                 "claimed_at": now - timedelta(minutes=20), "hit_count": 1}
+        col = _Collection([active, stale])
+        item = vendor_salt_worker.claim_next_vendor_salt_item(col, now=now)
+        self.assertEqual(item["identity_key"], "stale")
+        self.assertEqual(item["attempts"], 2)
+        self.assertTrue(item["claim_token"])
+        self.assertIsNone(vendor_salt_worker.claim_next_vendor_salt_item(col, now=now))
+
+    def test_consensus_rejects_conflict_and_wrong_strength(self):
+        syncer = object.__new__(ScrapeAndSync)
+        first = {"platform": "pharmeasy", "name": "Example 400mg Tablet", "composition": "Rifaximin (400mg)"}
+        second = {"platform": "truemeds", "name": "Example 400mg Tablet", "composition": "Rifaximin (400mg)"}
+        salt, sources = syncer._vendor_salt_consensus("Example 400mg Tablet", [first, second], {}, None)
+        self.assertEqual(salt, "Rifaximin (400mg)")
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(syncer._vendor_salt_consensus("Example 400mg Tablet", [first], {}, None), ("", []))
+        self.assertEqual(syncer._vendor_salt_consensus("Example 400mg Tablet", [first, {**second, "composition": "Rifampicin (400mg)"}], {}, None), ("", []))
+        self.assertEqual(syncer._vendor_salt_consensus("Example 400mg Tablet", [first, {**second, "name": "Example 550mg Tablet"}], {}, None), ("", []))
+
+    def test_duplicate_submissions_and_claims_are_atomic(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import mongomock
+        from pymongo.errors import DuplicateKeyError
+        col = mongomock.MongoClient().MEDSAVE.vendor_salt_queue
+        col.create_index("identity_key", unique=True)
+        now = datetime.utcnow()
+        def submit(_):
+            col.update_one({"identity_key": "same 400"},
+                {"$setOnInsert": {"status": "PENDING", "attempts": 0, "next_attempt_at": now},
+                 "$inc": {"hit_count": 1}}, upsert=True)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(submit, range(50)))
+            self.assertEqual(col.count_documents({}), 1)
+            self.assertEqual(col.find_one({})["hit_count"], 50)
+            claimed = list(pool.map(lambda _: vendor_salt_worker.claim_next_vendor_salt_item(col, now), range(12)))
+        self.assertEqual(sum(item is not None for item in claimed), 1)
+        with self.assertRaises(DuplicateKeyError):
+            col.insert_one({"identity_key": "same 400"})
+        self.assertFalse(vendor_salt_worker.requeue_vendor_salt_item(col, "same 400"))
+        col.update_one({"identity_key": "same 400"}, {"$set": {"status": "FAILED"}})
+        self.assertTrue(vendor_salt_worker.requeue_vendor_salt_item(col, "same 400"))
+        self.assertEqual(col.find_one({})["attempts"], 0)
+
+    def test_dry_run_does_not_mutate_queue(self):
+        now = datetime.utcnow()
+        queue_docs = [
+            {
+                "_id": ObjectId(),
+                "identity_key": "rifagut 400",
+                "raw_query": "rifagut 400",
+                "status": "PENDING",
+                "hit_count": 2,
+                "attempts": 0,
+                "updated_at": now,
+            }
+        ]
+        fake_db = _FakeDb(queue_docs=queue_docs)
+        syncer = MagicMock()
+        syncer.engine = MagicMock()
+        syncer.engine.shutdown_async = AsyncMock()
+
+        stats = asyncio.run(
+            vendor_salt_worker.process_vendor_salt_queue_async(
+                fake_db,
+                syncer,
+                limit=10,
+                dry_run=True,
+            )
+        )
+        self.assertEqual(stats["dry_run_candidates"], 1)
+        self.assertEqual(queue_docs[0]["status"], "PENDING")
+
+    def test_main_requires_mongo_url_from_env(self):
+        with patch("vendor_salt_worker.load_dotenv"), patch.dict(
+            os.environ, {"MONGO_URL": ""}, clear=False
+        ):
+            code = vendor_salt_worker.main(["--dry-run"])
+        self.assertEqual(code, 1)
+
+    def test_http_only_1mg_adapter_never_boots_playwright(self):
+        fake_onemg = types.SimpleNamespace(
+            _build_query_variants=lambda q: [q],
+            _fetch_search_api_http_sync=MagicMock(
+                return_value=[{"name": "Rifagut 400 Tablet", "sale_price": 320.0}]
+            ),
+            _has_brand_hit=lambda q, rows: bool(rows),
+            get_page=MagicMock(side_effect=AssertionError("Playwright must not run")),
+        )
+        fake_onemg_mod = types.SimpleNamespace(OneMgSearchScraper=lambda delay=0: fake_onemg)
+        fake_scrapers_pkg = types.ModuleType("scrapers")
+        fake_scrapers_pkg.__path__ = []
+        with patch.dict(
+            sys.modules,
+            {"scrapers": fake_scrapers_pkg, "scrapers.onemg_search": fake_onemg_mod},
+        ):
+            adapter = vendor_salt_worker._OneMgHttpScraper(delay=0)
+            rows = asyncio.run(adapter.search_async("Rifagut 400 Tablet"))
+
+        self.assertEqual(len(rows), 1)
+        fake_onemg.get_page.assert_not_called()
+
+    def test_detail_scraper_sanitize_composition_rejects_prose(self):
+        import importlib.util
+
+        stubs = {}
+        if "bs4" not in sys.modules and importlib.util.find_spec("bs4") is None:
+            stubs["bs4"] = types.SimpleNamespace(BeautifulSoup=object)
+        if importlib.util.find_spec("scrapers") is None:
+            pkg = types.ModuleType("scrapers")
+            pkg.__path__ = []
+            stubs["scrapers"] = pkg
+            stubs["scrapers.base"] = types.SimpleNamespace(BaseScraper=object)
+
+        with patch.dict(sys.modules, stubs):
+            import detail_scraper
+
+            self.assertEqual(detail_scraper._sanitize_composition("is known to affect the"), "")
+            self.assertEqual(detail_scraper._sanitize_composition("Rifaximin is used to treat"), "")
+            self.assertEqual(detail_scraper._sanitize_composition("Paracetamol (650mg)"), "Paracetamol (650mg)")
+            self.assertEqual(detail_scraper._sanitize_composition("Vitamin D3 (60000 IU)"), "Vitamin D3 (60000 IU)")
+            self.assertEqual(
+                detail_scraper._sanitize_composition("a combination of Calcium Carbonate and Vitamin D3"),
+                "Calcium Carbonate and Vitamin D3",
+            )
+
+
+class TestScheduledRunnerVendorSalt(unittest.TestCase):
+    def test_scheduled_runner_vendor_salt_dry_run_and_live_mock(self):
+        import scheduled_runner
+
+        now = datetime.utcnow()
+        queue_docs = [
+            {
+                "_id": ObjectId(),
+                "identity_key": "rifagut 400",
+                "raw_query": "rifagut 400",
+                "status": "PENDING",
+                "hit_count": 4,
+                "attempts": 0,
+                "updated_at": now,
+            }
+        ]
+        med_docs = [
+            {
+                "_id": ObjectId(),
+                "name": "rifagut 400",
+                "normalized_name": "rifagut 400",
+                "salt": "Rifaximin (400mg)",
+                "dosage_form": "Tablet",
+                "pack_size": "Strip of 10 Tablets",
+            }
+        ]
+        fake_db = _FakeDb(queue_docs=queue_docs, med_docs=med_docs)
+        fake_client = MagicMock()
+        fake_client.get_database.return_value = fake_db
+
+        fake_syncer = MagicMock()
+        fake_syncer.engine = MagicMock()
+        fake_syncer.engine.shutdown_async = AsyncMock()
+        async def scrape(*args, **kwargs):
+            med_docs[0].update(salt_verified=True, salt_evidence_sources=["1mg", "pharmeasy"], salt_evidence_salt=med_docs[0]["salt"], salt_evidence_checked_at=datetime.utcnow())
+            return True
+        fake_syncer._process_medicine = AsyncMock(side_effect=scrape)
+        fake_syncer.last_drift_alarms = []
+
+        with (
+            patch("dotenv.load_dotenv"),
+            patch.dict(os.environ, {"MONGO_URL": "mongodb://localhost:27017"}, clear=False),
+            patch("pymongo.MongoClient", return_value=fake_client),
+            patch.object(vendor_salt_worker, "_build_syncer", return_value=fake_syncer),
+        ):
+            code_dry = scheduled_runner.run(
+                update_clinical=False,
+                do_dedup=False,
+                dedup_apply=False,
+                do_llm_backfill=False,
+                mode="vendor-salt",
+                limit=5,
+                dry_run=True,
+                http_only=True,
+            )
+            self.assertEqual(code_dry, scheduled_runner.EXIT_OK)
+            self.assertEqual(queue_docs[0]["status"], "PENDING")
+
+            code_live = scheduled_runner.run(
+                update_clinical=False,
+                do_dedup=False,
+                dedup_apply=False,
+                do_llm_backfill=False,
+                mode="vendor-salt",
+                limit=5,
+                dry_run=False,
+                http_only=True,
+            )
+            self.assertEqual(code_live, scheduled_runner.EXIT_OK)
+            self.assertEqual(queue_docs[0]["status"], "RESOLVED")
+            self.assertEqual(queue_docs[0]["resolved_salt"], "Rifaximin (400mg)")
+
+    def test_scheduled_runner_vendor_salt_requires_mongo_url(self):
+        import scheduled_runner
+
+        with patch("dotenv.load_dotenv"), patch.dict(os.environ, {"MONGO_URL": ""}, clear=False):
+            code = scheduled_runner.run(
+                update_clinical=False,
+                do_dedup=False,
+                dedup_apply=False,
+                do_llm_backfill=False,
+                mode="vendor-salt",
+                dry_run=True,
+                http_only=True,
+            )
+        self.assertEqual(code, scheduled_runner.EXIT_FAIL)
+
+    def test_http_search_engine_exposes_search_1mg_async_and_close(self):
+        eng = object.__new__(vendor_salt_worker.VendorHttpSearchEngine)
+        eng.timeout_s = 5.0
+        eng._platform_stats = {}
+
+        fake_1mg = MagicMock()
+        fake_1mg.platform_name = "1mg"
+        fake_1mg.search_async = AsyncMock(return_value=[{"platform": "1mg", "name": "Rifagut 400"}])
+        fake_pe = MagicMock()
+        fake_pe.platform_name = "pharmeasy"
+        eng.scrapers = [fake_pe, fake_1mg]
+
+        hits = asyncio.run(eng.search_1mg_async("Rifagut 400"))
+        self.assertEqual(len(hits), 1)
+        fake_1mg.search_async.assert_awaited_once_with("Rifagut 400")
+
+        eng.close()
+        fake_pe.close.assert_called_once()
+        fake_1mg.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

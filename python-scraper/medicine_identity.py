@@ -157,17 +157,31 @@ _SALT_PROSE_MARKERS = frozenset({
     "powder", "injection", "tablet", "tablets", "capsule", "capsules",
     "syrup", "suspension", "solution", "cream", "ointment", "gel", "lotion",
     "spray", "sachet", "vial", "drops", "about", "uses", "benefits", "works",
+    # English grammar / verb prose markers (rejects fragments like "is known to affect the")
+    "is", "are", "was", "were", "be", "been", "being",
+    "known", "to", "affect", "affects", "the", "used", "use", "treat", "treats",
+    "may", "might", "cause", "causes", "help", "helps", "that", "which", "when",
+    "where", "from", "this", "these", "those", "your", "you", "can", "will",
+    "should", "also", "into", "have", "has", "had", "do", "does", "did",
+    "not", "only", "by", "for", "of", "in", "on", "at", "as", "an", "a",
+    "or", "but", "it", "its",
 })
 
 
 def _salt_is_molecular(salt_key: str) -> bool:
     """True if a normalized salt_key looks like a real composition (1-5 molecule
-    tokens, no prose/form markers) rather than scraped webpage boilerplate. Used
-    to decide whether a salt can be trusted to confirm a molecule echo."""
-    toks = salt_key.split()
+    tokens, no prose/form/grammar markers) rather than scraped webpage boilerplate.
+    Used to decide whether a salt can be trusted to confirm a molecule echo."""
+    toks = [t for t in re.split(r"[\s+/,-]+", (salt_key or "").strip().lower()) if t]
     if not (1 <= len(toks) <= 5):
         return False
-    return not any(t in _SALT_PROSE_MARKERS for t in toks)
+    for idx, tok in enumerate(toks):
+        # Allow "vitamin a" while blocking article "a" in prose fragments.
+        if tok == "a" and idx > 0 and toks[idx - 1] == "vitamin":
+            continue
+        if tok in _SALT_PROSE_MARKERS:
+            return False
+    return True
 
 
 # Molecule synonyms: different accepted names for the SAME active, folded to one

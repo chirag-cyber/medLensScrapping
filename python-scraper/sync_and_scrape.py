@@ -3,6 +3,7 @@ import sys
 import time
 import json
 import asyncio
+from decimal import Decimal
 import logging
 import argparse
 from datetime import datetime
@@ -13,7 +14,7 @@ from bson.objectid import ObjectId
 from dotenv import load_dotenv
 
 from search_engine import UnifiedSearchEngine, pick_best_per_platform
-from medicine_identity import parse_identity, is_same_medicine, brand_prefix, _salt_is_molecular
+from medicine_identity import parse_identity, is_same_medicine, brand_prefix, _salt_is_molecular, _normalize_salt_key, _units_compatible
 
 # Define state file path
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".sync-state-python.json")
@@ -126,13 +127,74 @@ class ScrapeAndSync:
         """Extract primary salt name without dosages for fuzzy matching."""
         if not salt_string:
             return ""
-        # Remove numbers, mg, ml, gm, etc. and trailing DB prose markers
-        clean = re.sub(r'\d+\.?\d*\s*(mg|ml|gm|mcg|g|%)', '', salt_string, flags=re.IGNORECASE)
+        # Remove numbers, mg, ml, gm, mcg, iu, g, % and trailing DB prose markers
+        clean = re.sub(r'\d+\.?\d*\s*(mcg|mg|ml|gm|iu|g|%)', '', salt_string, flags=re.IGNORECASE)
         clean = re.sub(r'\b(?:as\s+its\s+main|as\s+main)\b', '', clean, flags=re.IGNORECASE)
         # Remove parentheses and split by common separators (including '/')
         clean = clean.replace('(', '').replace(')', '').replace('+', ',').replace('/', ',').replace(' and ', ',')
         words = [w.strip().lower() for w in clean.split(',') if len(w.strip()) > 3]
         return " ".join(sorted(words))
+
+    def _pick_valid_inline_composition(self, matches: list) -> str:
+        """Pick the first valid molecular salt from inline search result compositions."""
+        from detail_scraper import _sanitize_composition
+
+        priority_platforms = ('truemeds', 'platinumrx', 'pharmeasy', 'medplus')
+        ordered = []
+        for plat in priority_platforms:
+            ordered.extend(m for m in (matches or []) if (m.get('platform') or '').lower() == plat)
+        for match in ordered:
+            raw_comp = (match.get('composition') or '').strip()
+            if not raw_comp:
+                continue
+            cleaned = _sanitize_composition(raw_comp)
+            if cleaned and _salt_is_molecular(self._normalize_salt(cleaned)):
+                return cleaned
+        return ""
+
+    def _vendor_salt_consensus(self, query, matches, clinical_info, clinical_platform):
+        """Require independent, exact medicine evidence before updating shared clinical records."""
+        from detail_scraper import _sanitize_composition
+        identity = parse_identity(query)
+        evidence = {}
+        for match in matches:
+            platform = str(match.get("platform") or "").lower()
+            if not platform or not is_same_medicine(identity, parse_identity(match.get("name", ""))):
+                continue
+            composition = _sanitize_composition(str(match.get("composition") or ""))
+            if composition and _salt_is_molecular(self._normalize_salt(composition)):
+                evidence.setdefault(platform, composition)
+            if platform == clinical_platform:
+                detail = _sanitize_composition(str(clinical_info.get("composition") or ""))
+                if detail and _salt_is_molecular(self._normalize_salt(detail)):
+                    if platform in evidence and _normalize_salt_key(evidence[platform]) != _normalize_salt_key(detail):
+                        return "", []
+                    evidence[platform] = detail
+        if len(evidence) < 2:
+            return "", []
+        salts = {_normalize_salt_key(value) for value in evidence.values()}
+        if len(salts) != 1:
+            return "", []
+        return next(iter(evidence.values())), sorted(evidence)
+
+    @staticmethod
+    def _resolve_pack_size(clinical_info: dict, best_matches: list) -> str:
+        """Resolve pack_size from clinical_info or highest-priority matched price row."""
+        clinical_pack = str((clinical_info or {}).get('pack_size') or '').strip()
+        if clinical_pack:
+            return clinical_pack
+        preferred_order = ('1mg', 'pharmeasy', 'truemeds', 'platinumrx', 'apollo', 'netmeds', 'medplus')
+        for plat in preferred_order:
+            for m in (best_matches or []):
+                if (m.get('platform') or '').lower() == plat:
+                    ps = str(m.get('pack_size') or '').strip()
+                    if ps:
+                        return ps
+        for m in (best_matches or []):
+            ps = str(m.get('pack_size') or '').strip()
+            if ps:
+                return ps
+        return ""
 
     def _brand_bypass_tokens(self, text: str) -> set:
         """Tokenize brand/form words for Brand-match bypass (normalizing hyphens and plural forms)."""
@@ -257,6 +319,7 @@ class ScrapeAndSync:
         valid_matches = []
         normalized_ground_truth = self._normalize_salt(ground_truth_salt)
         query_words = self._brand_bypass_tokens(query)
+        query_identity = parse_identity(query)
 
         dead_fn = getattr(getattr(self, "engine", None), "dead_platforms", None)
         onemg_unavailable = "1mg" in dead_fn() if callable(dead_fn) else False
@@ -264,6 +327,24 @@ class ScrapeAndSync:
         for match in best_matches:
             platform = match['platform']
             price_name = match['name'].lower()
+
+            candidate_identity = parse_identity(price_name)
+            if query_identity.strength and candidate_identity.strength and (
+                query_identity.strength_nums != candidate_identity.strength_nums
+            ):
+                # Preserve explicitly evidenced combination totals, e.g. 625 = 500+125.
+                # A single-dose 1mg vs 0.5mg mismatch is never a combination.
+                truth = parse_identity(ground_truth_salt)
+                combo = (len(query_identity.strength_nums) == 1 and len(candidate_identity.strength_nums) > 1
+                         and candidate_identity.strength_nums == truth.strength_nums
+                         and all(dose.endswith(":mg") for dose in candidate_identity.strength)
+                         and sum(map(Decimal, candidate_identity.strength_nums)) == Decimal(query_identity.strength_nums[0]))
+                if not combo:
+                    continue
+            if query_identity.strength_nums == candidate_identity.strength_nums and not _units_compatible(query_identity, candidate_identity):
+                continue
+            if query_identity.form and candidate_identity.form and query_identity.form != candidate_identity.form:
+                continue
 
             # Fast-path: If the candidate's name heavily overlaps with our original query,
             # we assume it's a direct brand match and bypass the expensive 1mg salt lookup.
@@ -684,7 +765,8 @@ class ScrapeAndSync:
                                 force_clinical=False, seed_urls=None, run_id: str = None,
                                 allow_substitute_discovery: bool = True,
                                 verify_dropped_substitutes: bool = False,
-                                expand_substitutes: bool = False):
+                                expand_substitutes: bool = False,
+                                require_vendor_consensus: bool = False):
         """Searches all platforms and updates MongoDB."""
         t0 = time.time()
         logger.info(f"--- Processing: '{query}' (run_id: {run_id or 'none'}) ---")
@@ -735,16 +817,30 @@ class ScrapeAndSync:
         
         # 3. Fetch clinical data (if new medicine or forced)
         clinical_info = {}
+        clinical_platform = None
         if not existing_med_id or force_clinical:
             onemg_url = next((m['url'] for m in best_matches if m['platform'] == '1mg'), None)
             netmeds_url = next((m['url'] for m in best_matches if m['platform'] == 'netmeds'), None)
-            api_composition = next((m.get('composition') for m in best_matches if m['platform'] in ('truemeds', 'platinumrx') and m.get('composition')), None)
             
             logger.info("Fetching clinical data...")
             clinical_info = await self.clinical_fetcher.fetch_clinical_data_async(onemg_url=onemg_url, netmeds_url=netmeds_url)
-            
-            if not clinical_info.get('composition') and api_composition:
-                clinical_info['composition'] = api_composition
+            # The vendor HTTP worker uses 1mg details; if both URLs exist, provenance is ambiguous.
+            clinical_platform = "1mg" if onemg_url and not netmeds_url else "netmeds" if netmeds_url and not onemg_url else None
+
+            if not require_vendor_consensus and not clinical_info.get('composition'):
+                api_composition = self._pick_valid_inline_composition(best_matches)
+                if api_composition:
+                    clinical_info['composition'] = api_composition
+
+        evidence_sources = []
+        if require_vendor_consensus:
+            best_matches = [match for match in best_matches if is_same_medicine(
+                parse_identity(query), parse_identity(match.get("name", "")))]
+            proven_salt, evidence_sources = self._vendor_salt_consensus(query, best_matches, clinical_info, clinical_platform)
+            if not proven_salt:
+                logger.warning("Vendor salt lookup lacks consistent independent composition evidence for %r", query)
+                return False
+            clinical_info["composition"] = proven_salt
 
         # 3.5 Validate matches using salt comparison
         existing_med_doc = None
@@ -775,6 +871,7 @@ class ScrapeAndSync:
 
         # 4. Save to database
         med_id = existing_med_id
+        resolved_pack_size = self._resolve_pack_size(clinical_info, best_matches)
         
         # Insert/Update Medicine record
         if not existing_med_id:
@@ -823,6 +920,7 @@ class ScrapeAndSync:
                 "prescription_status": clinical_info.get('prescription_status', ''),
                 "administration_route": clinical_info.get('administration_route', ''),
                 "dosage_form": clinical_info.get('dosage_form', ''),
+                "pack_size": resolved_pack_size,
                 "faq": clinical_info.get('faqs', []),
                 # Entity-graph edges + storage: detail_scraper already extracts
                 # these (substitutes/drug_interactions top-10, storage) — persist
@@ -863,6 +961,8 @@ class ScrapeAndSync:
                                 f"'{normalized_name}' (identity: {new_ident.key}) "
                                 f"— updating, not inserting.")
                             break
+            if require_vendor_consensus:
+                med_doc.update(salt_evidence_sources=evidence_sources, salt_evidence_salt=salt_raw, salt_evidence_checked_at=datetime.utcnow(), salt_verified=True)
             if existing:
                 med_id = existing['_id']
                 # Update clinical fields if empty
@@ -870,6 +970,14 @@ class ScrapeAndSync:
                 for k, v in med_doc.items():
                     if k not in ['created_at', 'name', 'normalized_name'] and v and not existing.get(k):
                         update_fields[k] = v
+                if require_vendor_consensus:
+                    update_fields.update({
+                        "salt": salt_raw, "normalized_salt": normalized_salt, "primary_salt_key": primary_salt_key,
+                        "salt_evidence_sources": evidence_sources, "salt_evidence_salt": salt_raw, "salt_evidence_checked_at": datetime.utcnow(),
+                        "salt_verified": True,
+                    })
+                    if existing.get("salt") and existing["salt"] != salt_raw:
+                        update_fields["salt_review_previous"] = existing["salt"]
                 if update_fields:
                     update_fields['updated_at'] = datetime.utcnow()
                     self.medicines_col.update_one({"_id": med_id}, {"$set": update_fields})
@@ -886,7 +994,10 @@ class ScrapeAndSync:
                 raw_salt = clinical_info.get('salt') or clinical_info.get('composition')
                 if raw_salt:
                     norm_salt = self._normalize_salt(raw_salt)
-                    if norm_salt and _salt_is_molecular(norm_salt):
+                    existing_proven = existing_med_doc and existing_med_doc.get("salt_verified") is True and len(existing_med_doc.get("salt_evidence_sources") or []) >= 2
+                    if existing_proven and raw_salt.strip().casefold() != str(existing_med_doc.get("salt") or "").strip().casefold():
+                        logger.warning("Existing independently verified composition differs from single-source refresh; keeping existing salt.")
+                    elif norm_salt and _salt_is_molecular(norm_salt):
                         update_fields['salt'] = raw_salt
                         update_fields['normalized_salt'] = norm_salt
                         update_fields['primary_salt_key'] = raw_salt.lower().replace(' ', '_')
@@ -904,6 +1015,9 @@ class ScrapeAndSync:
                         continue
                     update_fields[key] = clinical_info[key]
                 
+                if resolved_pack_size:
+                    update_fields['pack_size'] = resolved_pack_size
+
                 if clinical_info.get('faqs'):
                     update_fields['faq'] = clinical_info['faqs']
                     

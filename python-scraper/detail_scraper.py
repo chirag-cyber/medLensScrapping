@@ -52,9 +52,19 @@ def _sanitize_composition(comp: str) -> str:
     """
     if not comp:
         return ""
-    salvaged = re.sub(r'^\s*(a\s+)?combination\s+of\s+', '', comp, flags=re.IGNORECASE)
-    if _salt_is_molecular(_normalize_salt_key(salvaged)):
-        return salvaged.strip()
+    salvaged = re.sub(r'^\s*(a\s+)?combination\s+of\s+', '', comp, flags=re.IGNORECASE).strip()
+    if not salvaged or len(salvaged) < 3:
+        return ""
+    # Check both raw tokens (preserving short stop-words like "is", "to", "a")
+    # and normalized tokens so prose fragments cannot slip past length pruning.
+    if _salt_is_molecular(salvaged) and _salt_is_molecular(_normalize_salt_key(salvaged)):
+        return salvaged
+    # Also accept parenthesized strengths/units (e.g. "Paracetamol (650mg)") when
+    # the normalized key is molecular and raw text has no prose markers.
+    stripped_doses = re.sub(r'\(\s*\d+(?:\.\d+)?\s*(?:mg|ml|gm|mcg|iu|g|%)\s*\)', ' ', salvaged, flags=re.IGNORECASE)
+    stripped_doses = re.sub(r'\d+(?:\.\d+)?\s*(?:mg|ml|gm|mcg|iu|g|%)', ' ', stripped_doses, flags=re.IGNORECASE)
+    if _salt_is_molecular(stripped_doses) and _salt_is_molecular(_normalize_salt_key(salvaged)):
+        return salvaged
     logger.warning(f"Discarding prose composition (not a molecular salt): {comp[:60]!r}")
     return ""
 

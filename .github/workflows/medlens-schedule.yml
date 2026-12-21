@@ -24,8 +24,13 @@ jobs:
         shell: bash
         run: |
           case "$MEDLENS_TASK" in
-            hot|daily|discovery|catalogue) ;;
+            hot|daily|discovery|catalogue)
+              gh workflow run medlens-azure.yml --repo "$GITHUB_REPOSITORY" --ref master \
+                -f task="$MEDLENS_TASK" -f schedule_run_id="$GITHUB_RUN_ID"
+              ;;
+            vendor-salt)
+              gh workflow run medlens-azure.yml --repo "$GITHUB_REPOSITORY" --ref master \
+                -f task="$MEDLENS_TASK" -f http_only=true -f schedule_run_id="$GITHUB_RUN_ID"
+              ;;
             *) exit 64 ;;
           esac
-          gh workflow run medlens-azure.yml --repo "$GITHUB_REPOSITORY" --ref master \
-            -f task="$MEDLENS_TASK" -f schedule_run_id="$GITHUB_RUN_ID"

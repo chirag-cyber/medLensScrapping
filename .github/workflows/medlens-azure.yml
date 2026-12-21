@@ -14,6 +14,11 @@ on:
           - daily
           - discovery
           - catalogue
+          - vendor-salt
+      http_only:
+        description: Skip GitHub Chromium relay for pure-HTTP vendor-salt runs
+        type: boolean
+        default: false
       vendor_proof:
         description: Verify the vendor VM using the one-medicine proof
         type: boolean
@@ -42,8 +47,8 @@ jobs:
     env:
       VENDOR_PROOF: ${{ inputs.vendor_proof }}
       MEDLENS_RELAY_ORIGIN: ${{ inputs.vendor_proof && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
-      # All scrape tasks, including manual dispatches, use the GitHub Chromium relay.
-      GITHUB_BROWSER: 'true'
+      # All scrape tasks except http-only vendor-salt use the GitHub Chromium relay.
+      GITHUB_BROWSER: ${{ (inputs.task == 'vendor-salt' && inputs.http_only) && 'false' || 'true' }}
       TASK: ${{ inputs.task }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -64,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$TASK" in
-            proof|hot|daily|discovery|catalogue) ;;
+            proof|hot|daily|discovery|catalogue|vendor-salt) ;;
             *) exit 64 ;;
           esac
           if [[ "$VENDOR_PROOF" == 'true' && "$TASK" != proof ]]; then

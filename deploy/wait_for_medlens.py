@@ -17,7 +17,7 @@ OPENING = time(7, 30)
 LAST_START = time(22, 0)
 RETRY_MINUTES = (0, 30, 90)
 ORIGINS = {"https://seller.mymedisaathi.com", "https://api.mymedisaathi.com"}
-TASKS = {"hot", "daily", "discovery", "catalogue"}
+TASKS = {"hot", "daily", "discovery", "catalogue", "vendor-salt"}
 AUDIENCE = "https://api.mymedisaathi.com/_ops/medlens"
 GATEWAY_ERRORS = {502, 503, 504, 521, 522, 523, 524}
 

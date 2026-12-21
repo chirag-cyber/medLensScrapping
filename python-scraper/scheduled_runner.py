@@ -158,7 +158,7 @@ def release_lock():
 
 def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfill: bool,
         mode: str = "legacy", shard: int = 0, total_shards: int = 4, limit: int = None, run_id: str = None,
-        dry_run: bool = False, max_runtime_minutes: float = 45) -> int:
+        dry_run: bool = False, max_runtime_minutes: float = 45, http_only: bool = False) -> int:
     """Run the sync pass, then optional dedup. Returns a process exit code."""
     # Imported lazily so --help / lock-skip do not pay the MongoClient connect.
     from sync_and_scrape import ScrapeAndSync
@@ -189,12 +189,35 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
     discovery_sort = [("last_discovery_attempt_at", 1), ("hit_count", -1), ("last_seen_at", -1)]
 
     logger.info("=" * 70)
-    logger.info("Scheduled run START (mode=%s, shard=%d/%d, update_clinical=%s, dry_run=%s)",
-                mode, shard, total_shards, update_clinical, dry_run)
+    logger.info("Scheduled run START (mode=%s, shard=%d/%d, update_clinical=%s, dry_run=%s, http_only=%s)",
+                mode, shard, total_shards, update_clinical, dry_run, http_only)
     logger.info("=" * 70)
 
     # ── Stage 1: price + clinical sync (resumable or queue-driven) ──
-    scraper = ScrapeAndSync()
+    # In production, MONGO_URL must point to Azure DocumentDB
+    # (docdb-cluster-20261210-1743 / MEDSAVE), not Atlas.
+    scraper = None
+    vendor_client = None
+    if mode == "vendor-salt":
+        import vendor_salt_worker
+        from dotenv import load_dotenv
+        from pymongo import MongoClient
+
+        load_dotenv()
+        mongo_url = (os.getenv("MONGO_URL") or "").strip()
+        if not mongo_url:
+            logger.error("MONGO_URL is not set; cannot run vendor-salt mode against MEDSAVE.")
+            return EXIT_FAIL
+        db_name = (os.getenv("MONGO_DB_NAME") or "MEDSAVE").strip() or "MEDSAVE"
+        if http_only or dry_run:
+            vendor_client = MongoClient(mongo_url)
+            vendor_db = vendor_client.get_database(db_name)
+            scraper = vendor_salt_worker._build_syncer(vendor_db, vendor_client, http_only=True)
+        else:
+            scraper = ScrapeAndSync()
+            vendor_db = scraper.db
+    else:
+        scraper = ScrapeAndSync()
     try:
         if dry_run:
             logger.info("DRY-RUN MODE ENABLED: Simulating queue operations without scraper execution.")
@@ -233,9 +256,37 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
                 ).sort(discovery_sort).limit(actual_limit))
                 logger.info("[DRY-RUN] Found %d qualified search misses ready for discovery: %s",
                             len(misses), [m.get("raw_query") for m in misses[:5]])
+            elif mode == "vendor-salt":
+                import vendor_salt_worker
+
+                actual_limit = limit or vendor_salt_worker.DEFAULT_LIMIT
+                stats = asyncio.run(
+                    vendor_salt_worker.process_vendor_salt_queue_async(
+                        vendor_db,
+                        scraper,
+                        limit=actual_limit,
+                        dry_run=True,
+                    )
+                )
+                logger.info("[DRY-RUN] Vendor-salt sync finished: %s", stats)
             else:
                 logger.info("[DRY-RUN] Legacy mode checked: medicines in DB = %d", scraper.medicines_col.count_documents({}))
             logger.info("[DRY-RUN] Simulation successful. No external network requests executed.")
+
+        elif mode == "vendor-salt":
+            import vendor_salt_worker
+
+            actual_limit = limit or vendor_salt_worker.DEFAULT_LIMIT
+            stats = asyncio.run(
+                vendor_salt_worker.process_vendor_salt_queue_async(
+                    vendor_db,
+                    scraper,
+                    limit=actual_limit,
+                    dry_run=False,
+                    max_runtime_seconds=min(25, max_runtime_minutes) * 60,
+                )
+            )
+            logger.info("Vendor-salt sync finished: %s", stats)
 
         elif mode in ("hot", "shard"):
             import db_queue
@@ -378,10 +429,16 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
                          "This runner does not delete database records automatically.")
         logger.exception("Sync pass FAILED: %s", e)
     finally:
-        try:
-            scraper.close()
-        except Exception as e:
-            logger.warning("scraper.close() error (ignoring): %s", e)
+        if scraper is not None and hasattr(scraper, "close"):
+            try:
+                scraper.close()
+            except Exception as e:
+                logger.warning("scraper.close() error (ignoring): %s", e)
+        if vendor_client is not None:
+            try:
+                vendor_client.close()
+            except Exception as e:
+                logger.warning("vendor_client.close() error (ignoring): %s", e)
 
     # ── Stage 2: dedup (dry-run unless explicitly applied) ──
     if not failed and do_dedup and mode in ("legacy", "shard", "hot"):
@@ -421,8 +478,10 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
 def main():
     ap = argparse.ArgumentParser(
         description="Unattended scheduled scraper run (sync + optional dedup).")
-    ap.add_argument("--mode", choices=["legacy", "hot", "shard", "discover"], default="legacy",
-                    help="Execution mode: legacy (full catalog), hot (trending), shard (matrix), discover (search misses)")
+    ap.add_argument("--mode", choices=["legacy", "hot", "shard", "discover", "vendor-salt"], default="legacy",
+                    help="Execution mode: legacy (full catalog), hot (trending), shard (matrix), discover (search misses), vendor-salt (MEDSAVE.vendor_salt_queue)")
+    ap.add_argument("--http-only", action="store_true",
+                    help="Use pure-HTTP pharmacy scrapers only in vendor-salt mode (skip Playwright browser boot).")
     ap.add_argument("--shard", type=int, default=0, help="Shard index (0..total_shards-1) for shard mode")
     ap.add_argument("--total-shards", type=int, default=4, help="Total number of parallel shards")
     ap.add_argument("--limit", type=int, default=None, help="Maximum medicines to process in this run")
@@ -465,6 +524,7 @@ def main():
             run_id=args.run_id,
             dry_run=args.dry_run,
             max_runtime_minutes=args.max_runtime_minutes,
+            http_only=args.http_only,
         )
     except Exception as e:
         logger.exception("Unhandled error in scheduled run: %s", e)

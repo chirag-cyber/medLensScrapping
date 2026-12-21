@@ -1,0 +1,50 @@
+name: Vendor Salt Lookup (MEDSAVE.vendor_salt_queue)
+
+on:
+  schedule:
+    # Every 30 min inside Azure relay window: 07:30–22:00 IST (02:00–16:30 UTC),
+    # matching deploy/wait_for_medlens.py OPENING=07:30 and LAST_START=22:00 exactly.
+    # Target DB on Azure VM is DocumentDB (docdb-cluster-20261210-1743 / MEDSAVE), not Atlas.
+    - cron: '30 7 * * *'
+      timezone: Asia/Kolkata
+    - cron: '0,30 8-21 * * *'
+      timezone: Asia/Kolkata
+    - cron: '0 22 * * *'
+      timezone: Asia/Kolkata
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: Max queue items to process (advisory; VM unit uses its configured limit)
+        type: string
+        default: '20'
+      http_only:
+        description: Use pure-HTTP scrapers only (skip GitHub Chromium relay)
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  dispatch-schedule:
+    if: github.event_name == 'schedule' && vars.MEDLENS_VENDOR_SALT_ENABLED == 'true'
+    permissions:
+      actions: write
+    uses: ./.github/workflows/medlens-schedule.yml
+    with:
+      task: vendor-salt
+
+  dispatch-manual:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_HTTP_ONLY: ${{ inputs.http_only }}
+    steps:
+      - name: Dispatch vendor-salt job via MedLens Azure workflow
+        shell: bash
+        run: |
+          gh workflow run medlens-azure.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f task=vendor-salt -f http_only="$INPUT_HTTP_ONLY"

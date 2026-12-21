@@ -12,7 +12,7 @@ import jwt
 
 from medlens_identity import workflow_run
 
-TASKS = {"proof", "hot", "daily", "discovery", "catalogue"}
+TASKS = {"proof", "hot", "daily", "discovery", "catalogue", "vendor-salt"}
 DB = "/var/lib/medlens-github/state/runs.sqlite3"
 ROOT_COMMAND = "/usr/local/bin/medlens-github"
 
