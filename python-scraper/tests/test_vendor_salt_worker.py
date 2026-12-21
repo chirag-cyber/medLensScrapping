@@ -815,6 +815,206 @@ class TestScheduledRunnerVendorSalt(unittest.TestCase):
             self.assertEqual(med_doc["pack_size"], "Strip of 10 Tablets")
             self.assertEqual(stored_prices[0]["sale_price"], 120.0)
 
+    def test_pack_only_lookup_captures_pack_when_salt_and_prices_absent(self):
+        import importlib.util
+
+        stubs = {}
+        if "bs4" not in sys.modules and importlib.util.find_spec("bs4") is None:
+            stubs["bs4"] = types.SimpleNamespace(BeautifulSoup=object)
+        if importlib.util.find_spec("scrapers") is None:
+            pkg = types.ModuleType("scrapers")
+            pkg.__path__ = []
+            stubs["scrapers"] = pkg
+            stubs["scrapers.base"] = types.SimpleNamespace(BaseScraper=object)
+
+        med_id = ObjectId()
+        med_doc = {
+            "_id": med_id,
+            "name": "PackOnly 200 Tablet",
+            "normalized_name": "packonly 200 tablet",
+            "salt": "ExistingSalt (200mg)",
+            "dosage_form": "Tablet",
+        }
+        stored_prices = [{"medicine_id": med_id, "platform": "apollo", "sale_price": 85.0, "mrp": 100.0}]
+
+        class _MemPrices:
+            def find(self, query, projection=None):
+                return [dict(r) for r in stored_prices]
+
+            def delete_many(self, query, session=None):
+                raise AssertionError("Pack-only run must not delete existing prices")
+
+            def insert_many(self, docs, session=None):
+                raise AssertionError("Pack-only run must not insert prices")
+
+        class _MemMeds:
+            def find_one(self, query):
+                if query.get("_id") == med_id or query.get("normalized_name") == med_doc["normalized_name"]:
+                    return dict(med_doc)
+                return None
+
+            def find(self, query):
+                return [dict(med_doc)]
+
+            def update_one(self, query, update):
+                med_doc.update(update.get("$set", {}))
+
+        with patch.dict(sys.modules, stubs):
+            import sync_and_scrape
+
+            syncer = object.__new__(sync_and_scrape.ScrapeAndSync)
+            syncer.client = MagicMock()
+            syncer.db = None
+            syncer.medicines_col = _MemMeds()
+            syncer.prices_col = _MemPrices()
+            syncer.history_col = MagicMock()
+            syncer.engine = types.SimpleNamespace(
+                scrapers=[types.SimpleNamespace(platform_name="pharmeasy")],
+                search_all_async=AsyncMock(return_value=[{
+                    "platform": "pharmeasy",
+                    "name": "PackOnly 200 Tablet",
+                    "url": "https://pharmeasy.example/packonly",
+                    "mrp": 0.0,
+                    "sale_price": 0.0,
+                    "pack_size": "Strip of 10 Tablets",
+                    "composition": "",
+                }]),
+                search_selected_async=AsyncMock(return_value=[]),
+                shutdown_async=AsyncMock(),
+            )
+            syncer.clinical_fetcher = types.SimpleNamespace(
+                fetch_clinical_data_async=AsyncMock(return_value={})
+            )
+            syncer._pdp_backfill = AsyncMock(side_effect=lambda q, m, e, s: m)
+            syncer._validate_matches = AsyncMock(side_effect=lambda q, m, g, is_new=False: m)
+
+            # Salt-mode lookup must still reject missing salt consensus
+            salt_ok = asyncio.run(
+                syncer._process_medicine(
+                    "PackOnly 200 Tablet",
+                    existing_med_id=None,
+                    force_clinical=True,
+                    allow_substitute_discovery=False,
+                    verify_dropped_substitutes=False,
+                    expand_substitutes=False,
+                    require_vendor_consensus=True,
+                    allow_pack_only=False,
+                )
+            )
+            self.assertFalse(salt_ok)
+            self.assertNotIn("pack_size", med_doc)
+
+            # Pack-only worker run resolves pack_size while leaving salt and apollo price untouched
+            now = datetime.utcnow()
+            queue_docs = [{
+                "_id": ObjectId(),
+                "identity_key": "packonly 200|form=tablet",
+                "raw_query": "PackOnly 200 Tablet",
+                "original_name": "PACKONLY 200 TAB",
+                "status": "PENDING",
+                "lookup_reason": "pack_size",
+                "hit_count": 1,
+                "attempts": 0,
+                "updated_at": now,
+            }]
+            fake_db = _FakeDb(queue_docs=queue_docs, med_docs=[med_doc])
+            stats = asyncio.run(
+                vendor_salt_worker.process_vendor_salt_queue_async(fake_db, syncer, limit=1, dry_run=False)
+            )
+            self.assertEqual(stats["resolved"], 1)
+            self.assertEqual(queue_docs[0]["status"], "RESOLVED")
+            self.assertEqual(queue_docs[0]["resolution_kind"], "pack_only")
+            self.assertEqual(queue_docs[0]["pack_size"], "Strip of 10 Tablets")
+            self.assertEqual(queue_docs[0]["resolved_salt"], "")
+            self.assertEqual(med_doc["salt"], "ExistingSalt (200mg)")
+            self.assertEqual(med_doc["pack_size"], "Strip of 10 Tablets")
+            self.assertEqual(stored_prices[0]["sale_price"], 85.0)
+
+    def test_processing_pack_only_requeues_for_salt_when_pending_salt_rescrape_set(self):
+        now = datetime.utcnow()
+        queue_docs = [{
+            "_id": ObjectId(),
+            "identity_key": "racepack 50|form=tablet",
+            "raw_query": "RacePack 50 Tablet",
+            "original_name": "RACEPACK 50 TAB",
+            "status": "PENDING",
+            "lookup_reason": "pack_size",
+            "hit_count": 1,
+            "attempts": 0,
+            "updated_at": now,
+        }]
+        fake_db = _FakeDb(queue_docs=queue_docs, med_docs=[])
+
+        # Use a minimal matched_count-aware update_one wrapper so CAS branches execute faithfully.
+        orig_col = fake_db.get_collection("vendor_salt_queue")
+
+        def _cas_match(doc, query):
+            for k, v in query.items():
+                if isinstance(v, dict):
+                    if "$ne" in v and doc.get(k) == v["$ne"]:
+                        return False
+                elif doc.get(k) != v:
+                    return False
+            return True
+
+        def _cas_update_one(query, update):
+            for doc in orig_col.docs:
+                if _cas_match(doc, query):
+                    doc.update(update.get("$set", {}))
+                    for k in update.get("$unset", {}):
+                        doc.pop(k, None)
+                    return types.SimpleNamespace(matched_count=1, modified_count=1)
+            return types.SimpleNamespace(matched_count=0, modified_count=0)
+
+        orig_col.update_one = _cas_update_one
+
+        syncer = MagicMock()
+        syncer.engine = MagicMock()
+        syncer.engine.shutdown_async = AsyncMock()
+        captured_kwargs = []
+
+        async def _mid_scrape(_query, **kwargs):
+            captured_kwargs.append(dict(kwargs))
+            # Simulate a missing-salt invoice arriving mid-PROCESSING
+            queue_docs[0]["pending_salt_rescrape"] = True
+            queue_docs[0]["pending_salt_invoice_ref"] = "inv-salt-mid"
+            queue_docs[0]["hit_count"] = 2
+            syncer._last_vendor_pack_only = {"pack_size": "Strip of 10 Tablets", "dosage_form": "Tablet"}
+            return True
+
+        syncer._process_medicine = AsyncMock(side_effect=_mid_scrape)
+        stats = asyncio.run(
+            vendor_salt_worker.process_vendor_salt_queue_async(fake_db, syncer, limit=1, dry_run=False)
+        )
+        self.assertEqual(stats["resolved"], 0)
+        self.assertEqual(stats["retried"], 1)
+        self.assertTrue(captured_kwargs[0].get("allow_pack_only"))
+        self.assertEqual(queue_docs[0]["status"], "PENDING")
+        self.assertEqual(queue_docs[0]["lookup_reason"], "salt")
+        self.assertEqual(queue_docs[0]["attempts"], 0)
+        self.assertEqual(queue_docs[0]["pack_size"], "Strip of 10 Tablets")
+        self.assertNotIn("claim_token", queue_docs[0])
+        self.assertNotIn("pending_salt_rescrape", queue_docs[0])
+
+        # Also verify failure path with pending_salt_rescrape resets to PENDING salt (not NOT_FOUND)
+        queue_docs[0]["attempts"] = 4
+        queue_docs[0]["lookup_reason"] = "pack_size"
+
+        async def _mid_fail(_query, **kwargs):
+            queue_docs[0]["pending_salt_rescrape"] = True
+            syncer._last_vendor_pack_only = None
+            return False
+
+        syncer._process_medicine = AsyncMock(side_effect=_mid_fail)
+        stats_fail = asyncio.run(
+            vendor_salt_worker.process_vendor_salt_queue_async(fake_db, syncer, limit=1, dry_run=False)
+        )
+        self.assertEqual(stats_fail["not_found"], 0)
+        self.assertEqual(queue_docs[0]["status"], "PENDING")
+        self.assertEqual(queue_docs[0]["lookup_reason"], "salt")
+        self.assertEqual(queue_docs[0]["attempts"], 0)
+        self.assertNotIn("pending_salt_rescrape", queue_docs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -307,8 +307,13 @@ def _mark_retry_or_terminal(
         backoff_minutes = 15 * (2 ** (attempts - 1))
         next_attempt_at = now + timedelta(minutes=backoff_minutes)
 
-    queue_col.update_one(
-        {"_id": item["_id"], "status": "PROCESSING", "claim_token": item.get("claim_token")},
+    res = queue_col.update_one(
+        {
+            "_id": item["_id"],
+            "status": "PROCESSING",
+            "claim_token": item.get("claim_token"),
+            "pending_salt_rescrape": {"$ne": True},
+        },
         {
             "$set": {
                 "status": status,
@@ -319,6 +324,34 @@ def _mark_retry_or_terminal(
             }
         },
     )
+    if res is not None and getattr(res, "matched_count", 1) == 0:
+        requeue = queue_col.update_one(
+            {
+                "_id": item["_id"],
+                "status": "PROCESSING",
+                "claim_token": item.get("claim_token"),
+                "pending_salt_rescrape": True,
+            },
+            {
+                "$set": {
+                    "status": "PENDING",
+                    "attempts": 0,
+                    "lookup_reason": "salt",
+                    "next_attempt_at": now,
+                    "updated_at": now,
+                    "last_error": None,
+                },
+                "$unset": {
+                    "claim_token": "",
+                    "claimed_at": "",
+                    "pending_salt_rescrape": "",
+                    "pending_salt_invoice_ref": "",
+                    "resolution_kind": "",
+                },
+            },
+        )
+        if requeue is not None and getattr(requeue, "matched_count", 0) == 1:
+            return "PENDING"
     return status
 
 
@@ -400,17 +433,24 @@ async def process_vendor_salt_queue_async(
                 continue
 
             try:
-                scraped_ok = await asyncio.wait_for(syncer._process_medicine(
-                    raw_query,
-                    existing_med_id=None,
-                    force_clinical=True,
-                    allow_substitute_discovery=False,
-                    verify_dropped_substitutes=False,
-                    expand_substitutes=False,
-                    require_vendor_consensus=True,
-                ), timeout=min(ITEM_TIMEOUT_SECONDS, max(1, deadline - time.monotonic())))
+                syncer._last_vendor_pack_only = None
+                process_kwargs: Dict[str, Any] = {
+                    "existing_med_id": None,
+                    "force_clinical": True,
+                    "allow_substitute_discovery": False,
+                    "verify_dropped_substitutes": False,
+                    "expand_substitutes": False,
+                    "require_vendor_consensus": True,
+                }
+                if item.get("lookup_reason") == "pack_size" and not item.get("pending_salt_rescrape"):
+                    process_kwargs["allow_pack_only"] = True
+                scraped_ok = await asyncio.wait_for(
+                    syncer._process_medicine(raw_query, **process_kwargs),
+                    timeout=min(ITEM_TIMEOUT_SECONDS, max(1, deadline - time.monotonic())),
+                )
                 med = find_resolved_medicine(medicines_col, raw_query, original_name, item.get("claimed_at"))
                 resolved_salt = (med or {}).get("salt", "").strip()
+                pack_only = getattr(syncer, "_last_vendor_pack_only", None)
                 if scraped_ok and med and is_valid_resolved_salt(resolved_salt):
                     done_now = datetime.utcnow()
                     queue_col.update_one(
@@ -432,10 +472,75 @@ async def process_vendor_salt_queue_async(
                                 "resolved_at": done_now,
                                 "updated_at": done_now,
                                 "last_error": None,
-                            }
+                            },
+                            "$unset": {
+                                "pending_salt_rescrape": "",
+                                "pending_salt_invoice_ref": "",
+                            },
                         },
                     )
                     stats["resolved"] += 1
+                elif (
+                    scraped_ok
+                    and item.get("lookup_reason") == "pack_size"
+                    and isinstance(pack_only, dict)
+                    and str(pack_only.get("pack_size") or "").strip()
+                ):
+                    done_now = datetime.utcnow()
+                    pack_size_val = str(pack_only["pack_size"]).strip()
+                    pack_form_val = str(pack_only.get("dosage_form") or "")
+                    done_res = queue_col.update_one(
+                        {
+                            "_id": item["_id"],
+                            "status": "PROCESSING",
+                            "claim_token": item.get("claim_token"),
+                            "pending_salt_rescrape": {"$ne": True},
+                        },
+                        {
+                            "$set": {
+                                "status": "RESOLVED",
+                                "resolution_kind": "pack_only",
+                                "resolved_salt": "",
+                                "pack_size": pack_size_val,
+                                "dosage_form": pack_form_val,
+                                "resolved_at": done_now,
+                                "updated_at": done_now,
+                                "last_error": None,
+                            }
+                        },
+                    )
+                    if done_res is not None and getattr(done_res, "matched_count", 1) == 0:
+                        requeue_res = queue_col.update_one(
+                            {
+                                "_id": item["_id"],
+                                "status": "PROCESSING",
+                                "claim_token": item.get("claim_token"),
+                                "pending_salt_rescrape": True,
+                            },
+                            {
+                                "$set": {
+                                    "status": "PENDING",
+                                    "attempts": 0,
+                                    "lookup_reason": "salt",
+                                    "pack_size": pack_size_val,
+                                    "dosage_form": pack_form_val,
+                                    "next_attempt_at": done_now,
+                                    "updated_at": done_now,
+                                    "last_error": None,
+                                },
+                                "$unset": {
+                                    "claim_token": "",
+                                    "claimed_at": "",
+                                    "pending_salt_rescrape": "",
+                                    "pending_salt_invoice_ref": "",
+                                    "resolution_kind": "",
+                                },
+                            },
+                        )
+                        if requeue_res is not None and getattr(requeue_res, "matched_count", 0) == 1:
+                            stats["retried"] += 1
+                    else:
+                        stats["resolved"] += 1
                 else:
                     reason = (
                         "Scraped medicine lacked valid molecular salt."

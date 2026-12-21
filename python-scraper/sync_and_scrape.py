@@ -766,7 +766,8 @@ class ScrapeAndSync:
                                 allow_substitute_discovery: bool = True,
                                 verify_dropped_substitutes: bool = False,
                                 expand_substitutes: bool = False,
-                                require_vendor_consensus: bool = False):
+                                require_vendor_consensus: bool = False,
+                                allow_pack_only: bool = False):
         """Searches all platforms and updates MongoDB."""
         t0 = time.time()
         logger.info(f"--- Processing: '{query}' (run_id: {run_id or 'none'}) ---")
@@ -833,11 +834,38 @@ class ScrapeAndSync:
                     clinical_info['composition'] = api_composition
 
         evidence_sources = []
+        self._last_vendor_pack_only = None
         if require_vendor_consensus:
             best_matches = [match for match in best_matches if is_same_medicine(
                 parse_identity(query), parse_identity(match.get("name", "")))]
             proven_salt, evidence_sources = self._vendor_salt_consensus(query, best_matches, clinical_info, clinical_platform)
             if not proven_salt:
+                if allow_pack_only:
+                    pack_only = self._resolve_pack_size(clinical_info, best_matches)
+                    if pack_only:
+                        # Pack-only fallback: never write unverified salt or touch prices.
+                        new_ident = parse_identity(query)
+                        prefix = brand_prefix(query)
+                        if prefix and hasattr(self, "medicines_col") and self.medicines_col is not None:
+                            for cand in self.medicines_col.find(
+                                {"normalized_name": {"$regex": f"^{re.escape(prefix)}", "$options": "i"}}
+                            ):
+                                cand_ident = parse_identity(
+                                    cand.get("normalized_name") or cand.get("name") or "",
+                                    cand.get("salt", ""),
+                                )
+                                if is_same_medicine(new_ident, cand_ident) and not cand.get("pack_size"):
+                                    self.medicines_col.update_one(
+                                        {"_id": cand["_id"]},
+                                        {"$set": {"pack_size": pack_only, "updated_at": datetime.utcnow()}},
+                                    )
+                                    break
+                        self._last_vendor_pack_only = {
+                            "pack_size": pack_only,
+                            "dosage_form": (clinical_info.get("dosage_form") or "").strip(),
+                        }
+                        logger.info("Pack-only evidence captured for %r (salt/prices untouched)", query)
+                        return True
                 logger.warning("Vendor salt lookup lacks consistent independent composition evidence for %r", query)
                 return False
             clinical_info["composition"] = proven_salt
