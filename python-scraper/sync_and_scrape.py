@@ -1026,6 +1026,15 @@ class ScrapeAndSync:
         # 5. Update Prices collection
         priced = self._sanitize_prices(best_matches)
         if not priced:
+            if require_vendor_consensus and med_id and clinical_info.get("composition"):
+                # Corroborated salt/pack evidence was already saved on `medicines`.
+                # Keep existing price rows untouched and still report success so
+                # vendor_salt_worker does not retry an out-of-stock/zero-price SKU.
+                logger.info(
+                    f"No sane prices for '{query}' — keeping existing prices; "
+                    f"corroborated vendor salt/pack evidence was saved."
+                )
+                return True
             # A scrape that yields NO sane prices must not wipe good prices that
             # are already stored — keep them and skip the rewrite. Otherwise one
             # bad scrape (all zero / all rejected) would blank a medicine's whole
