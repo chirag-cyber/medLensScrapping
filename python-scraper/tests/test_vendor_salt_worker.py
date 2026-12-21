@@ -565,6 +565,154 @@ class TestScheduledRunnerVendorSalt(unittest.TestCase):
         fake_pe.close.assert_called_once()
         fake_1mg.close.assert_called_once()
 
+    def test_vendor_consensus_preserves_unchecked_apollo_price(self):
+        import importlib.util
+        import pathlib
+
+        stubs = {}
+        if "bs4" not in sys.modules and importlib.util.find_spec("bs4") is None:
+            stubs["bs4"] = types.SimpleNamespace(BeautifulSoup=object)
+        if importlib.util.find_spec("scrapers") is None:
+            pkg = types.ModuleType("scrapers")
+            pkg.__path__ = []
+            stubs["scrapers"] = pkg
+            stubs["scrapers.base"] = types.SimpleNamespace(BaseScraper=object)
+
+        med_id = ObjectId()
+        med_doc = {
+            "_id": med_id,
+            "name": "Example 400mg Tablet",
+            "normalized_name": "example 400mg tablet",
+            "salt": "Rifaximin (400mg)",
+            "dosage_form": "Tablet",
+        }
+
+        class _MemPrices:
+            def __init__(self, rows):
+                self.rows = list(rows)
+
+            def find(self, query, projection=None):
+                return [
+                    dict(r)
+                    for r in self.rows
+                    if all(r.get(k) == v for k, v in query.items())
+                ]
+
+            def delete_many(self, query, session=None):
+                def _matches(row):
+                    for k, v in query.items():
+                        if isinstance(v, dict) and "$in" in v:
+                            if row.get(k) not in v["$in"]:
+                                return False
+                        elif row.get(k) != v:
+                            return False
+                    return True
+
+                self.rows = [r for r in self.rows if not _matches(r)]
+
+            def insert_many(self, docs, session=None):
+                self.rows.extend(dict(d) for d in docs)
+
+        class _MemMeds:
+            def find_one(self, query):
+                if query.get("_id") == med_id or query.get("normalized_name") == med_doc["normalized_name"]:
+                    return dict(med_doc)
+                return None
+
+            def find(self, query):
+                return []
+
+            def update_one(self, query, update):
+                med_doc.update(update.get("$set", {}))
+
+            def insert_one(self, doc):
+                return types.SimpleNamespace(inserted_id=med_id)
+
+        class _MemHistory:
+            def __init__(self):
+                self.rows = []
+
+            def insert_many(self, docs, session=None):
+                self.rows.extend(dict(d) for d in docs)
+
+        class _FakeClient:
+            def start_session(self):
+                raise RuntimeError("standalone test client")
+
+        with patch.dict(sys.modules, stubs):
+            import sync_and_scrape
+
+            syncer = object.__new__(sync_and_scrape.ScrapeAndSync)
+            syncer.client = _FakeClient()
+            syncer.db = None
+            syncer.medicines_col = _MemMeds()
+            syncer.prices_col = _MemPrices([
+                {"medicine_id": med_id, "platform": "apollo", "sale_price": 120.0, "mrp": 150.0},
+                {"medicine_id": med_id, "platform": "pharmeasy", "sale_price": 110.0, "mrp": 150.0},
+            ])
+            syncer.history_col = _MemHistory()
+
+            scrapers = [
+                types.SimpleNamespace(platform_name=p)
+                for p in ("pharmeasy", "platinumrx", "truemeds", "1mg")
+            ]
+            pe_match = {
+                "platform": "pharmeasy",
+                "name": "Example 400mg Tablet",
+                "url": "https://pharmeasy.example/1",
+                "mrp": 150.0,
+                "sale_price": 100.0,
+                "composition": "Rifaximin (400mg)",
+            }
+            tm_match = {
+                "platform": "truemeds",
+                "name": "Example 400mg Tablet",
+                "url": "https://truemeds.example/1",
+                "mrp": 150.0,
+                "sale_price": 98.0,
+                "composition": "Rifaximin (400mg)",
+            }
+
+            syncer.engine = types.SimpleNamespace(
+                scrapers=scrapers,
+                search_all_async=AsyncMock(return_value=[pe_match, tm_match]),
+                search_selected_async=AsyncMock(return_value=[]),
+            )
+            syncer.clinical_fetcher = types.SimpleNamespace(
+                fetch_clinical_data_async=AsyncMock(return_value={})
+            )
+            syncer._pdp_backfill = AsyncMock(side_effect=lambda q, m, e, s: m)
+            syncer._validate_matches = AsyncMock(side_effect=lambda q, m, g, is_new=False: m)
+
+            ok = asyncio.run(
+                syncer._process_medicine(
+                    "Example 400mg Tablet",
+                    existing_med_id=None,
+                    force_clinical=True,
+                    allow_substitute_discovery=False,
+                    verify_dropped_substitutes=False,
+                    expand_substitutes=False,
+                    require_vendor_consensus=True,
+                )
+            )
+            self.assertTrue(ok)
+            by_platform = {r["platform"]: r["sale_price"] for r in syncer.prices_col.rows}
+            self.assertEqual(by_platform["apollo"], 120.0)
+            self.assertEqual(by_platform["pharmeasy"], 100.0)
+            self.assertEqual(by_platform["truemeds"], 98.0)
+
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        workflow_text = (repo_root / ".github/workflows/medlens-azure.yml").read_text()
+        self.assertIn(
+            "if: env.GITHUB_BROWSER == 'true' || inputs.schedule_run_id != ''",
+            workflow_text,
+        )
+        apache_text = (repo_root / "deploy/medlens-trigger.apache.conf").read_text()
+        self.assertIn(
+            'ProxyPassMatch "^/_ops/medlens/(proof|hot|daily|discovery|catalogue|vendor-salt)$"',
+            apache_text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

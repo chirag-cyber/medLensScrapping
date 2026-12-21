@@ -1098,7 +1098,20 @@ class ScrapeAndSync:
                 logger.warning(f"Atomic finalize failed for '{query}': {reason}")
                 return False
         else:
-            self._write_prices_atomic(med_id, price_entries, history_rows)
+            checked_platforms = None
+            if require_vendor_consensus:
+                checked_platforms = {
+                    s.platform_name.lower()
+                    for s in getattr(getattr(self, "engine", None), "scrapers", [])
+                    if getattr(s, "platform_name", None)
+                } | {e["platform"].lower() for e in price_entries if e.get("platform")}
+                checked_platforms = checked_platforms or None
+            self._write_prices_atomic(
+                med_id,
+                price_entries,
+                history_rows,
+                checked_platforms=checked_platforms,
+            )
 
         if history_rows:
             logger.info(
@@ -1178,16 +1191,23 @@ class ScrapeAndSync:
             })
         return rows
 
-    def _write_prices_atomic(self, med_id, price_entries, history_rows):
+    def _write_prices_atomic(self, med_id, price_entries, history_rows, checked_platforms=None):
         """Replace the live price grid and append history as ONE atomic unit.
 
         delete(prices) + insert(prices) + insert(price_history) run inside a
         transaction so a crash can never leave a medicine with zero/partial
-        prices (the old delete-then-N-inserts left exactly that window). Falls
+        prices (the old delete-then-N-inserts left exactly that window). When
+        `checked_platforms` is provided, only rows for those platforms are
+        deleted so prices from unchecked platforms are preserved. Falls
         back to a best-effort non-transactional path if the deployment can't do
         transactions (e.g. a standalone mongod in local dev)."""
         def _ops(session=None):
-            self.prices_col.delete_many({"medicine_id": med_id}, session=session)
+            delete_filter = {"medicine_id": med_id}
+            if checked_platforms:
+                delete_filter["platform"] = {
+                    "$in": sorted({str(p).lower() for p in checked_platforms if p})
+                }
+            self.prices_col.delete_many(delete_filter, session=session)
             if price_entries:
                 self.prices_col.insert_many(price_entries, session=session)
             if history_rows:
