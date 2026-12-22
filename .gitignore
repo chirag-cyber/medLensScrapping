@@ -12,6 +12,7 @@ __pycache__/
 # and the cursor is where a resumable sync left off — both are true only of the
 # machine that wrote them.
 .scheduler.lock
+.scheduler-vendor-salt.lock
 .sync-cursor.json
 .sync-state-python.json
 

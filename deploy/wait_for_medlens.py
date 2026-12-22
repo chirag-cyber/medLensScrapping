@@ -15,6 +15,9 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 OPENING = time(7, 30)
 LAST_START = time(22, 0)
+# The vendor worker is capped at 25 minutes. Leave 90 minutes before the
+# 00:30 IST nightly shutdown so a delayed evening dispatch still has time.
+VENDOR_SALT_LAST_START = time(23, 0)
 RETRY_MINUTES = (0, 30, 90)
 ORIGINS = {"https://seller.mymedisaathi.com", "https://api.mymedisaathi.com"}
 TASKS = {"hot", "daily", "discovery", "catalogue", "vendor-salt"}
@@ -76,10 +79,17 @@ def probe_relay(opener, endpoint, token_url, request_token):
     raise RuntimeError(f"Azure relay rejected the readiness check (HTTP {code}).")
 
 
-def wait_for_relay(probe, now, wait):
+def wait_for_relay(probe, now, wait, *, task=None):
     started = now()
     opening = datetime.combine(started.date(), OPENING, tzinfo=IST)
-    cutoff = datetime.combine(started.date(), LAST_START, tzinfo=IST)
+    last_start = VENDOR_SALT_LAST_START if task == "vendor-salt" else LAST_START
+    cutoff = datetime.combine(started.date(), last_start, tzinfo=IST)
+    if started >= cutoff or opening > started + timedelta(minutes=RETRY_MINUTES[-1]):
+        raise RuntimeError(
+            f"Scheduled {task or 'MedLens'} job started at {started:%H:%M} IST "
+            f"outside its same-day IST window ({OPENING:%H:%M}–{last_start:%H:%M}). "
+            "No Azure relay probe or scrape was started."
+        )
     planned = None
     for minutes in RETRY_MINUTES:
         run_at = max(started + timedelta(minutes=minutes), opening)
@@ -121,7 +131,7 @@ def main():
     def probe():
         probe_relay(opener, endpoint, token_url, request_token)
 
-    wait_for_relay(probe, lambda: datetime.now(IST), sleep)
+    wait_for_relay(probe, lambda: datetime.now(IST), sleep, task=task)
 
 
 if __name__ == "__main__":

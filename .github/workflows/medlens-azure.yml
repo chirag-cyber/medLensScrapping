@@ -36,7 +36,11 @@ concurrency:
 
 jobs:
   trigger:
-    if: github.ref == 'refs/heads/master' && (inputs.schedule_run_id == '' || vars.MEDLENS_SCHEDULES_ENABLED == 'true')
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (inputs.schedule_run_id == '' ||
+       (inputs.task == 'vendor-salt' && vars.MEDLENS_VENDOR_SALT_ENABLED == 'true') ||
+       (inputs.task != 'vendor-salt' && vars.MEDLENS_SCHEDULES_ENABLED == 'true'))
     name: Trigger MedLens
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -46,7 +50,7 @@ jobs:
       contents: read
     env:
       VENDOR_PROOF: ${{ inputs.vendor_proof }}
-      MEDLENS_RELAY_ORIGIN: ${{ inputs.vendor_proof && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
+      MEDLENS_RELAY_ORIGIN: ${{ (inputs.vendor_proof || inputs.task == 'vendor-salt') && 'https://seller.mymedisaathi.com' || vars.MEDLENS_RELAY_ORIGIN || 'https://api.mymedisaathi.com' }}
       # All scrape tasks except http-only vendor-salt use the GitHub Chromium relay.
       GITHUB_BROWSER: ${{ (inputs.task == 'vendor-salt' && inputs.http_only) && 'false' || 'true' }}
       TASK: ${{ inputs.task }}

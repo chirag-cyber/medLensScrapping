@@ -5,6 +5,8 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +19,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import db_queue
 import scheduled_runner
 from sync_and_scrape import ScrapeAndSync
+
+
+class SchedulerLockTests(unittest.TestCase):
+    def test_vendor_and_catalogue_locks_can_both_be_held(self):
+        with TemporaryDirectory() as tmp:
+            catalogue = Path(tmp) / ".scheduler.lock"
+            vendor = Path(tmp) / ".scheduler-vendor-salt.lock"
+            self.assertTrue(scheduled_runner.acquire_lock(catalogue))
+            self.assertTrue(scheduled_runner.acquire_lock(vendor))
+            self.assertFalse(scheduled_runner.acquire_lock(vendor))
+            scheduled_runner.release_lock(vendor)
+            self.assertTrue(catalogue.exists())
+            self.assertTrue(scheduled_runner.acquire_lock(vendor))
+
+    def test_vendor_mode_selects_its_own_lock_and_log(self):
+        with patch("sys.argv", ["scheduled_runner.py", "--mode", "vendor-salt", "--http-only"]), patch(
+            "scheduled_runner._configure_logging"
+        ) as configure, patch("scheduled_runner.acquire_lock", return_value=True) as acquire, patch(
+            "scheduled_runner.release_lock"
+        ) as release, patch("scheduled_runner.run", return_value=0), self.assertRaises(SystemExit) as exit_result:
+            scheduled_runner.main()
+        self.assertEqual(exit_result.exception.code, 0)
+        acquire.assert_called_once_with(scheduled_runner.VENDOR_LOCK_FILE)
+        release.assert_called_once_with(scheduled_runner.VENDOR_LOCK_FILE)
+        configure.assert_called_once_with(scheduled_runner.VENDOR_LOG_FILE)
 
 
 class QueueRecurrenceTests(unittest.TestCase):

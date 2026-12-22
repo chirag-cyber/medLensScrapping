@@ -2,8 +2,8 @@ name: Vendor Salt Lookup (MEDSAVE.vendor_salt_queue)
 
 on:
   schedule:
-    # Every 30 min inside Azure relay window: 07:30–22:00 IST (02:00–16:30 UTC),
-    # matching deploy/wait_for_medlens.py OPENING=07:30 and LAST_START=22:00 exactly.
+    # Schedule every 30 min from 07:30 through 22:00 IST.
+    # The vendor readiness gate accepts delayed starts before 23:00 IST.
     # Target DB on Azure VM is DocumentDB (docdb-cluster-20261210-1743 / MEDSAVE), not Atlas.
     - cron: '30 7 * * *'
       timezone: Asia/Kolkata

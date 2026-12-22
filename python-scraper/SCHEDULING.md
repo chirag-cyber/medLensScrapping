@@ -252,8 +252,10 @@ medlens@vendor-salt.service -p LoadState -p ExecStart`, run the worker in
 Enable VendorPortal `VENDOR_SALT_PUBLICATION_ENABLED=true` in staging. Confirm the unique queue index, fresh independent composition evidence, and
 `vendor_published_at` after VendorPortal's background publication. Confirm a failed
 lookup does not prevent purchase stock posting. Only then set the scraper repository
-variable `MEDLENS_VENDOR_SALT_ENABLED=true` to activate the new schedule. Existing schedules
-use their existing flags.
+variable `MEDLENS_VENDOR_SALT_ENABLED=true` to activate the new schedule. The Vendor Portal schedule uses this flag independently of
+`MEDLENS_SCHEDULES_ENABLED`. Vendor runs use their own lock and log, and target the
+Seller Portal relay. Scheduled runs are every 30 minutes from 07:30 through 22:00 IST.
+The readiness check accepts a delayed Vendor Portal start before 23:00 IST.
 
 A worker claim expires after 15 minutes; each item has a bounded timeout and at
 most five attempts. For an explicitly reviewed terminal identity, run

@@ -11,7 +11,10 @@ permissions: {}
 
 jobs:
   dispatch:
-    if: github.event_name == 'schedule' && github.ref == 'refs/heads/master' && github.run_attempt == 1 && vars.MEDLENS_SCHEDULES_ENABLED == 'true'
+    if: >-
+      github.event_name == 'schedule' && github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
+      ((inputs.task == 'vendor-salt' && vars.MEDLENS_VENDOR_SALT_ENABLED == 'true') ||
+       (inputs.task != 'vendor-salt' && vars.MEDLENS_SCHEDULES_ENABLED == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -20,7 +23,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       MEDLENS_TASK: ${{ inputs.task }}
     steps:
-      - name: Dispatch GitHub Chromium worker
+      - name: Dispatch MedLens worker
         shell: bash
         run: |
           case "$MEDLENS_TASK" in

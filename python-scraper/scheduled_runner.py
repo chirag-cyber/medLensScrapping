@@ -48,7 +48,9 @@ from logging.handlers import RotatingFileHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK_FILE = os.path.join(HERE, ".scheduler.lock")
+VENDOR_LOCK_FILE = os.path.join(HERE, ".scheduler-vendor-salt.lock")
 LOG_FILE = os.path.join(HERE, "scheduler.log")
+VENDOR_LOG_FILE = os.path.join(HERE, "scheduler-vendor-salt.log")
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -58,7 +60,7 @@ EXIT_DRIFT = 3
 logger = logging.getLogger("scheduled_runner")
 
 
-def _configure_logging():
+def _configure_logging(log_file=LOG_FILE):
     """stdout (for interactive / journald capture) + a rotating file (for cron,
     which throws stdout away). ~10MB x 5 keeps a bounded on-disk history."""
     logger.setLevel(logging.INFO)
@@ -71,7 +73,7 @@ def _configure_logging():
         logger.addHandler(stream)
 
         rotating = RotatingFileHandler(
-            LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+            log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )
         rotating.setFormatter(fmt)
         logger.addHandler(rotating)
@@ -108,19 +110,19 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def acquire_lock() -> bool:
-    """Create .scheduler.lock atomically. If it already exists, honor it only when
+def acquire_lock(lock_file=LOCK_FILE) -> bool:
+    """Create the selected scheduler lock atomically. If it already exists, honor it only when
     the recorded pid is still alive — otherwise treat it as stale (previous run was
     hard-killed) and take it over. Returns True on acquire, False if a live run holds it."""
     try:
-        fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with os.fdopen(fd, "w") as f:
             f.write(str(os.getpid()))
         return True
     except FileExistsError:
         # Someone holds it — is that someone still alive?
         try:
-            with open(LOCK_FILE, "r", encoding="utf-8") as f:
+            with open(lock_file, "r", encoding="utf-8") as f:
                 other = int((f.read().strip() or "-1"))
         except Exception:
             other = -1
@@ -128,18 +130,18 @@ def acquire_lock() -> bool:
         if _pid_alive(other):
             logger.warning(
                 "Another run (pid %s) holds %s — skipping this trigger.",
-                other, LOCK_FILE)
+                other, lock_file)
             return False
 
         logger.warning(
-            "Stale lock from dead pid %s — reclaiming %s.", other, LOCK_FILE)
+            "Stale lock from dead pid %s — reclaiming %s.", other, lock_file)
         try:
-            os.remove(LOCK_FILE)
+            os.remove(lock_file)
         except OSError:
             pass
         # One retry; if this races another starter, give up rather than double-run.
         try:
-            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             with os.fdopen(fd, "w") as f:
                 f.write(str(os.getpid()))
             return True
@@ -148,12 +150,12 @@ def acquire_lock() -> bool:
             return False
 
 
-def release_lock():
+def release_lock(lock_file=LOCK_FILE):
     try:
-        if os.path.exists(LOCK_FILE):
-            os.remove(LOCK_FILE)
+        if os.path.exists(lock_file):
+            os.remove(lock_file)
     except OSError as e:
-        logger.warning("Could not remove lock file %s: %s", LOCK_FILE, e)
+        logger.warning("Could not remove lock file %s: %s", lock_file, e)
 
 
 def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfill: bool,
@@ -506,9 +508,11 @@ def main():
     if args.total_shards <= 0 or not 0 <= args.shard < args.total_shards:
         ap.error("--shard must be in 0..total-shards-1 and --total-shards must be positive")
 
-    _configure_logging()
+    vendor_mode = args.mode == "vendor-salt"
+    lock_file = VENDOR_LOCK_FILE if vendor_mode else LOCK_FILE
+    _configure_logging(VENDOR_LOG_FILE if vendor_mode else LOG_FILE)
 
-    if not acquire_lock():
+    if not acquire_lock(lock_file):
         sys.exit(EXIT_LOCKED)
 
     try:
@@ -530,7 +534,7 @@ def main():
         logger.exception("Unhandled error in scheduled run: %s", e)
         code = EXIT_FAIL
     finally:
-        release_lock()
+        release_lock(lock_file)
 
     sys.exit(code)
 

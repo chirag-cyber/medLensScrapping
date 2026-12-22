@@ -64,6 +64,31 @@ class RetryWindowTests(unittest.TestCase):
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(self.waits, [1800])
 
+    def test_delayed_evening_vendor_run_can_probe_before_its_cutoff(self):
+        self.start_at(22, 37)
+        probe = Mock()
+        wait_for_relay(probe, self.now, self.wait, task="vendor-salt")
+        probe.assert_called_once_with()
+        self.assertEqual(self.waits, [])
+
+    def test_vendor_cutoff_and_other_job_cutoff_remain_enforced(self):
+        for task, hour, minute in (("vendor-salt", 23, 0), ("catalogue", 22, 37)):
+            with self.subTest(task=task):
+                self.start_at(hour, minute)
+                probe = Mock()
+                with self.assertRaisesRegex(RuntimeError, "No Azure relay probe or scrape"):
+                    wait_for_relay(probe, self.now, self.wait, task=task)
+                probe.assert_not_called()
+                self.assertEqual(self.waits, [])
+
+    def test_vendor_retries_never_cross_vendor_cutoff(self):
+        self.start_at(22, 37)
+        probe = Mock(side_effect=RelayUnavailable())
+        with self.assertRaisesRegex(RuntimeError, "same-day IST window"):
+            wait_for_relay(probe, self.now, self.wait, task="vendor-salt")
+        probe.assert_called_once_with()
+        self.assertEqual(self.waits, [])
+
     def test_after_midnight_runs_outside_retry_budget_do_not_start(self):
         self.start_at(1, 24)
         probe = Mock()
