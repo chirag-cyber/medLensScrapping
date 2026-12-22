@@ -48,9 +48,7 @@ from logging.handlers import RotatingFileHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK_FILE = os.path.join(HERE, ".scheduler.lock")
-VENDOR_LOCK_FILE = os.path.join(HERE, ".scheduler-vendor-salt.lock")
 LOG_FILE = os.path.join(HERE, "scheduler.log")
-VENDOR_LOG_FILE = os.path.join(HERE, "scheduler-vendor-salt.log")
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -60,7 +58,7 @@ EXIT_DRIFT = 3
 logger = logging.getLogger("scheduled_runner")
 
 
-def _configure_logging(log_file=LOG_FILE):
+def _configure_logging(log_file=None):
     """stdout (for interactive / journald capture) + a rotating file (for cron,
     which throws stdout away). ~10MB x 5 keeps a bounded on-disk history."""
     logger.setLevel(logging.INFO)
@@ -73,7 +71,7 @@ def _configure_logging(log_file=LOG_FILE):
         logger.addHandler(stream)
 
         rotating = RotatingFileHandler(
-            log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+            log_file or LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )
         rotating.setFormatter(fmt)
         logger.addHandler(rotating)
@@ -110,10 +108,11 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def acquire_lock(lock_file=LOCK_FILE) -> bool:
+def acquire_lock(lock_file=None) -> bool:
     """Create the selected scheduler lock atomically. If it already exists, honor it only when
     the recorded pid is still alive — otherwise treat it as stale (previous run was
     hard-killed) and take it over. Returns True on acquire, False if a live run holds it."""
+    lock_file = lock_file or LOCK_FILE
     try:
         fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with os.fdopen(fd, "w") as f:
@@ -150,7 +149,8 @@ def acquire_lock(lock_file=LOCK_FILE) -> bool:
             return False
 
 
-def release_lock(lock_file=LOCK_FILE):
+def release_lock(lock_file=None):
+    lock_file = lock_file or LOCK_FILE
     try:
         if os.path.exists(lock_file):
             os.remove(lock_file)
@@ -508,9 +508,12 @@ def main():
     if args.total_shards <= 0 or not 0 <= args.shard < args.total_shards:
         ap.error("--shard must be in 0..total-shards-1 and --total-shards must be positive")
 
-    vendor_mode = args.mode == "vendor-salt"
-    lock_file = VENDOR_LOCK_FILE if vendor_mode else LOCK_FILE
-    _configure_logging(VENDOR_LOG_FILE if vendor_mode else LOG_FILE)
+    lock_file, log_file = LOCK_FILE, LOG_FILE
+    if args.mode == "vendor-salt":
+        # The VM entrypoint redirects runtime files to its writable state directory.
+        lock_file = os.path.join(os.path.dirname(lock_file), ".scheduler-vendor-salt.lock")
+        log_file = os.path.join(os.path.dirname(log_file), "scheduler-vendor-salt.log")
+    _configure_logging(log_file)
 
     if not acquire_lock(lock_file):
         sys.exit(EXIT_LOCKED)

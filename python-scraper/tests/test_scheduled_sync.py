@@ -34,16 +34,20 @@ class SchedulerLockTests(unittest.TestCase):
             self.assertTrue(scheduled_runner.acquire_lock(vendor))
 
     def test_vendor_mode_selects_its_own_lock_and_log(self):
-        with patch("sys.argv", ["scheduled_runner.py", "--mode", "vendor-salt", "--http-only"]), patch(
-            "scheduled_runner._configure_logging"
-        ) as configure, patch("scheduled_runner.acquire_lock", return_value=True) as acquire, patch(
-            "scheduled_runner.release_lock"
-        ) as release, patch("scheduled_runner.run", return_value=0), self.assertRaises(SystemExit) as exit_result:
-            scheduled_runner.main()
-        self.assertEqual(exit_result.exception.code, 0)
-        acquire.assert_called_once_with(scheduled_runner.VENDOR_LOCK_FILE)
-        release.assert_called_once_with(scheduled_runner.VENDOR_LOCK_FILE)
-        configure.assert_called_once_with(scheduled_runner.VENDOR_LOG_FILE)
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch("sys.argv", ["scheduled_runner.py", "--mode", "vendor-salt", "--http-only"]), patch.multiple(
+                "scheduled_runner", LOCK_FILE=str(state / "runner.lock"), LOG_FILE=str(state / "scheduler.log"),
+            ), patch("scheduled_runner._configure_logging") as configure, patch(
+                "scheduled_runner.acquire_lock", return_value=True
+            ) as acquire, patch("scheduled_runner.release_lock") as release, patch(
+                "scheduled_runner.run", return_value=0
+            ), self.assertRaises(SystemExit) as exit_result:
+                scheduled_runner.main()
+            self.assertEqual(exit_result.exception.code, 0)
+            acquire.assert_called_once_with(str(state / ".scheduler-vendor-salt.lock"))
+            release.assert_called_once_with(str(state / ".scheduler-vendor-salt.lock"))
+            configure.assert_called_once_with(str(state / "scheduler-vendor-salt.log"))
 
 
 class QueueRecurrenceTests(unittest.TestCase):
