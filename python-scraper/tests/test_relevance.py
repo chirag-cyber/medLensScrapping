@@ -341,6 +341,14 @@ class TestValidationAndBatchHelpers(unittest.TestCase):
         self.assertEqual(minokem_n, 1.0)
         self.assertLess(minokem_f, 0.6)
 
+    def test_explicit_letter_suffix_rejects_other_variants(self):
+        for query in ("Gabavir M Tablet", "GABAVIR M TAB(ALU-ALU)"):
+            self.assertEqual(score(query, "Gabavir NT 400/10mg Tablet 10s"), 0)
+            self.assertEqual(score(query, "Gabavir-NT Tablet"), 0)
+            self.assertEqual(score(query, "Gabavir Tablet"), 0)
+            self.assertGreaterEqual(score(query, "Gabavir-M Tablet"), 0.2)
+        self.assertEqual(score("Minokem N 5 Solution", "Minokem-F 5% Solution"), 0)
+
     def test_apollo_extract_title_skips_pack_badge_lines(self):
         from scrapers.apollo import ApolloScraper
         blocks = [

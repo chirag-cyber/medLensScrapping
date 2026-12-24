@@ -6,7 +6,8 @@ import asyncio
 from decimal import Decimal
 import logging
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 import re
 from typing import Optional
 from pymongo import MongoClient
@@ -144,8 +145,8 @@ class ScrapeAndSync:
 
         self.engine = UnifiedSearchEngine(delay=1.0)
         self.clinical_fetcher = ClinicalDetailScraper(delay=0.5)
-        # Direct product-page fetcher — used ONLY to fill a platform that search
-        # missed, against a URL already stored from a previous sync.
+        # Reuse stored product URLs for verified price-only refreshes.
+        # A normal search remains the fallback and periodic discovery path.
         self.pdp_fetcher = PdpFetcher(delay=0.5)
 
         # Drift alarms from the most recent sync_all() run, as returned by
@@ -551,11 +552,15 @@ class ScrapeAndSync:
 
     def _platform_from_url(self, url: str) -> str:
         try:
-            host = url.split("/")[2].lower().replace("www.", "")
-        except IndexError:
+            parsed = urlsplit(url)
+            if (parsed.scheme not in ("http", "https") or parsed.username or parsed.password
+                    or parsed.port not in (None, 80, 443)):
+                return ""
+            host = parsed.hostname or ""
+        except (TypeError, ValueError):
             return ""
         for domain, platform in self._HOST_PLATFORM.items():
-            if host.endswith(domain):
+            if host == domain or host.endswith("." + domain):
                 return platform
         return ""
 
@@ -672,8 +677,66 @@ class ScrapeAndSync:
             out[platform] = url
         return out
 
+    async def _refresh_known_prices(self, query, med_id):
+        """Try fresh, previously matched product URLs before platform search."""
+        now = datetime.now(timezone.utc)
+        try:
+            rows = list(self.prices_col.find({"medicine_id": med_id}, {
+                "platform": 1, "name": 1, "url": 1, "pack_size": 1,
+                "manufacturer": 1, "image_url": 1, "mrp": 1, "sale_price": 1,
+                "scraped_at": 1, "last_search_at": 1,
+            }))
+        except Exception:
+            logger.warning("Could not load stored products; using normal search.")
+            return [], set()
+
+        enabled = {s.platform_name for s in self.engine.scrapers}
+        targets = {}
+        for row in rows:
+            platform = row.get("platform")
+            url = row.get("url") or ""
+            last_search = row.get("last_search_at") or row.get("scraped_at")
+            if not isinstance(last_search, datetime):
+                continue
+            if last_search.tzinfo is None:
+                last_search = last_search.replace(tzinfo=timezone.utc)
+            if not timedelta(0) <= now - last_search < timedelta(days=7):
+                continue
+            name = row.get("name")
+            if (platform not in enabled or not isinstance(url, str) or not url.startswith("https://")
+                    or self._platform_from_url(url) != platform
+                    or not isinstance(name, str)
+                    or not is_same_medicine(parse_identity(query), parse_identity(name))):
+                continue
+            targets[platform] = (row, last_search)
+
+        results = await asyncio.gather(*[
+            asyncio.to_thread(self.pdp_fetcher.fetch_for_refresh, platform, row["url"], row)
+            for platform, (row, _) in targets.items()
+        ], return_exceptions=True)
+        verified = []
+        for platform, result in zip(targets, results):
+            if not isinstance(result, dict):
+                continue
+            row, last_search = targets[platform]
+            identity = parse_identity(result["name"])
+            if not (is_same_medicine(parse_identity(row["name"]), identity)
+                    and is_same_medicine(parse_identity(query), identity)):
+                continue
+            old_pack_text = row.get("pack_size")
+            old_pack = _extract_pack_spec(old_pack_text if isinstance(old_pack_text, str) else "") or _extract_pack_spec(row["name"])
+            new_pack = _extract_pack_spec(result.get("pack_size") or "") or _extract_pack_spec(result["name"])
+            if not old_pack or old_pack != new_pack:
+                continue
+            result["pack_size"] = result.get("pack_size") or row.get("pack_size", "")
+            result["last_search_at"] = last_search
+            if pick_best_per_platform(query, [result]):
+                verified.append(result)
+                self.engine.record_direct_refresh(platform)
+        return verified, set(targets)
+
     async def _pdp_backfill(self, query: str, best_matches: list,
-                            existing_med_id=None, extra_urls=None) -> list:
+                            existing_med_id=None, extra_urls=None, skip_platforms=()) -> list:
         """Fill platforms search missed by re-fetching their known product page.
 
         Returns the merged, re-scored match list. Every PDP row passes through the
@@ -701,7 +764,7 @@ class ScrapeAndSync:
         seeded = self._urls_by_platform(extra_urls)
         # Stored URLs only fill a gap; seeded URLs always compete.
         known = self._known_platform_urls(existing_med_id)
-        targets = {p: known[p] for p in gaps if p in known}
+        targets = {p: known[p] for p in gaps if p in known and p not in skip_platforms}
         targets.update(seeded)
 
         if not targets:
@@ -899,8 +962,26 @@ class ScrapeAndSync:
                         self._last_vendor_resolved_query = query
         logger.info(f"--- Processing: '{query}' (run_id: {run_id or 'none'}) ---")
         
-        # 1. Search across all platforms
-        all_results = await self.engine.search_all_async(query)
+        # Existing price-only refreshes may skip search where the stored SKU
+        # supplies verified price/stock evidence. Clinical and vendor enrichment
+        # always retain the original discovery and consensus path.
+        direct_results, attempted_direct = [], set()
+        refresh = (
+            existing_med_id and isinstance(self.engine, UnifiedSearchEngine)
+            and not (force_clinical or seed_urls or require_vendor_consensus or allow_pack_only
+                     or expand_substitutes or verify_dropped_substitutes)
+            and os.getenv("MEDLENS_HTTP_FIRST", "1") != "0"
+        )
+        if refresh:
+            direct_results, attempted_direct = await self._refresh_known_prices(query, existing_med_id)
+            covered = {row["platform"] for row in direct_results}
+            remaining = [s for s in self.engine.scrapers if s.platform_name not in covered]
+            logger.info("[refresh] %s: %d verified direct products; %d platform searches",
+                        query, len(covered), len(remaining))
+            all_results = direct_results + await self.engine.search_selected_async(
+                query, remaining, http_first=bool(attempted_direct))
+        else:
+            all_results = await self.engine.search_all_async(query)
         if not all_results:
             if require_vendor_consensus:
                 self._last_vendor_error = "VENDOR_NO_PRODUCT_MATCH"
@@ -957,8 +1038,17 @@ class ScrapeAndSync:
         # fetch the product page directly IF we already know its URL from a
         # previous sync. Product URLs carry unguessable ids, so this only ever
         # re-fetches a URL already stored — it never guesses one.
-        best_matches = await self._pdp_backfill(
-            query, best_matches, existing_med_id, seed_urls)
+        if attempted_direct:
+            # Do not retry failed strict evidence through the loose PDP parser.
+            best_matches = await self._pdp_backfill(
+                query, best_matches, existing_med_id, seed_urls,
+                skip_platforms=attempted_direct)
+        else:
+            best_matches = await self._pdp_backfill(
+                query, best_matches, existing_med_id, seed_urls)
+
+        if require_vendor_consensus and requested_pack:
+            best_matches = [row for row in best_matches if _vendor_pack(row) == requested_pack]
 
         if require_vendor_consensus and requested_pack:
             best_matches = [row for row in best_matches if _vendor_pack(row) == requested_pack]
@@ -1283,6 +1373,7 @@ class ScrapeAndSync:
                 "image_url": med.get('image_url', ''),
                 "freshness_state": "Fresh",
                 "scraped_at": now,
+                "last_search_at": med.get("last_search_at", now),
                 "sync_run_id": run_id or "legacy_sync",
                 "raw_scraped_title": med['name'],
                 "scraper_engine_version": "v2.5.0",
@@ -1301,6 +1392,9 @@ class ScrapeAndSync:
             duration_ms = int((time.time() - t0) * 1000)
             dead_fn = getattr(getattr(self, "engine", None), "dead_platforms", None)
             dead_platforms = dead_fn() if callable(dead_fn) else set()
+            if attempted_direct:
+                # Failure to confirm a known SKU is not proof it was delisted.
+                dead_platforms = set(dead_platforms) | attempted_direct
             committed, reason = finalize_sync_atomic(
                 self.client, self.db, med_id, run_id,
                 price_entries, history_rows, duration_ms,
@@ -1311,6 +1405,10 @@ class ScrapeAndSync:
                 return False
         else:
             checked_platforms = None
+            if attempted_direct:
+                checked_platforms = {
+                    e["platform"] for e in price_entries
+                } | (set(old_rows) - attempted_direct)
             if require_vendor_consensus:
                 checked_platforms = {
                     s.platform_name.lower()
@@ -1318,12 +1416,13 @@ class ScrapeAndSync:
                     if getattr(s, "platform_name", None)
                 } | {e["platform"].lower() for e in price_entries if e.get("platform")}
                 checked_platforms = checked_platforms or None
-            self._write_prices_atomic(
-                med_id,
-                price_entries,
-                history_rows,
-                checked_platforms=checked_platforms,
-            )
+            if checked_platforms is None:
+                self._write_prices_atomic(med_id, price_entries, history_rows)
+            else:
+                self._write_prices_atomic(
+                    med_id, price_entries, history_rows,
+                    checked_platforms=checked_platforms,
+                )
 
         if history_rows:
             logger.info(
@@ -1356,17 +1455,21 @@ class ScrapeAndSync:
                             expand_substitutes=False,
                         )
                         if db is not None and getattr(db, "search_misses", None) is not None:
-                            now_sub = datetime.utcnow()
-                            db.search_misses.update_one(
-                                {"normalized_query": sub_query.lower()},
-                                {
-                                    "$set": {
-                                        "status": "SCRAPED" if sub_ok else "PENDING_DISCOVERY",
-                                        "last_discovery_attempt_at": now_sub,
+                            miss_filter = {"normalized_query": sub_query.lower(), "status": "PENDING_DISCOVERY"}
+                            if sub_ok:
+                                db.search_misses.update_one(
+                                    miss_filter,
+                                    {
+                                        "$set": {"status": "SCRAPED", "last_discovery_attempt_at": datetime.utcnow()},
+                                        "$unset": {"next_discovery_at": "", "last_discovery_error": ""},
+                                        "$inc": {"discovery_attempts": 1},
                                     },
-                                    "$inc": {"discovery_attempts": 1},
-                                },
-                            )
+                                )
+                            else:
+                                from db_queue import mark_discovery_failure
+                                miss = db.search_misses.find_one(miss_filter, {"_id": 1})
+                                if miss:
+                                    mark_discovery_failure(db, miss["_id"], "NO_VALIDATED_PRICES")
                         await asyncio.sleep(0.5)
             except Exception as e:
                 logger.warning(f"Same-salt substitute discovery error for '{query}' (ignoring): {e}")
@@ -1501,6 +1604,7 @@ class ScrapeAndSync:
                         "searched": searched,
                         "found": found,
                         "errors": errors,
+                        "direct_refreshes": stat.get("direct_refreshes", 0),
                         "yield_rate": round(found / searched, 4) if searched else 0.0,
                         "status": "DEAD" if is_dead else "HEALTHY",
                         "updated_at": now,

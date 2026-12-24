@@ -36,6 +36,12 @@ logger = logging.getLogger(__name__)
 MAX_QUEUE_ATTEMPTS = 5
 DEFAULT_LIMIT = 20
 CLAIM_LEASE_MINUTES = 15
+# Claims created before last_attempt_at was recorded can still have a
+# claimed_at timestamp or requeue counter.
+CLAIM_ORDER = [
+    ("last_attempt_at", 1), ("claimed_at", 1), ("requeue_count", 1),
+    ("created_at", 1), ("hit_count", -1), ("_id", 1),
+]
 ITEM_TIMEOUT_SECONDS = 180
 
 
@@ -220,7 +226,7 @@ def claim_next_vendor_salt_item(
     now: Optional[datetime] = None,
     max_attempts: int = MAX_QUEUE_ATTEMPTS,
 ) -> Optional[Dict[str, Any]]:
-    """Atomically claim the highest-priority pending lookup from vendor_salt_queue."""
+    """Claim new requests first, then rotate retries by oldest attempt."""
     ts = now or datetime.utcnow()
     return queue_col.find_one_and_update(
         _pending_claim_query(ts, max_attempts=max_attempts),
@@ -228,12 +234,13 @@ def claim_next_vendor_salt_item(
             "$set": {
                 "status": "PROCESSING",
                 "claimed_at": ts,
+                "last_attempt_at": ts,
                 "claim_token": uuid.uuid4().hex,
                 "updated_at": ts,
             },
             "$inc": {"attempts": 1},
         },
-        sort=[("hit_count", -1), ("updated_at", 1)],
+        sort=CLAIM_ORDER,
         return_document=ReturnDocument.AFTER,
     )
 
@@ -310,6 +317,9 @@ def _mark_retry_or_terminal(
                 "next_attempt_at": next_attempt_at,
                 "updated_at": now,
                 "last_error": error_message[:300],
+                "last_attempt_finished_at": now,
+                "last_attempt_outcome": terminal_status,
+                "last_attempt_error": error_message[:300],
             }
         },
     )
@@ -329,6 +339,9 @@ def _mark_retry_or_terminal(
                     "next_attempt_at": now,
                     "updated_at": now,
                     "last_error": None,
+                    "last_attempt_finished_at": now,
+                    "last_attempt_outcome": terminal_status,
+                    "last_attempt_error": error_message[:300],
                 },
                 "$unset": {
                     "claim_token": "",
@@ -362,7 +375,12 @@ async def process_vendor_salt_queue_async(
             queue_col.update_many(
                 {"status": "PROCESSING", "claimed_at": {"$lte": datetime.utcnow() - timedelta(minutes=CLAIM_LEASE_MINUTES)},
                  "attempts": {"$gte": max_attempts}},
-                {"$set": {"status": "FAILED", "last_error": "Worker lease expired after final attempt.", "updated_at": datetime.utcnow()}},
+                {"$set": {
+                    "status": "FAILED", "last_error": "Worker lease expired after final attempt.",
+                    "last_attempt_outcome": "FAILED", "last_attempt_finished_at": datetime.utcnow(),
+                    "last_attempt_error": "Worker lease expired after final attempt.",
+                    "updated_at": datetime.utcnow(),
+                }},
             )
     medicines_col = db_handle.get_collection("medicines")
     stats: Dict[str, Any] = {
@@ -378,7 +396,7 @@ async def process_vendor_salt_queue_async(
         now = datetime.utcnow()
         candidates = list(
             queue_col.find(_pending_claim_query(now, max_attempts=max_attempts))
-            .sort([("hit_count", -1), ("updated_at", 1)])
+            .sort(CLAIM_ORDER)
             .limit(max(1, limit))
         )
         stats["dry_run_candidates"] = len(candidates)
@@ -473,6 +491,9 @@ async def process_vendor_salt_queue_async(
                                 "resolved_at": done_now,
                                 "updated_at": done_now,
                                 "last_error": None,
+                                "last_attempt_finished_at": done_now,
+                                "last_attempt_outcome": "RESOLVED",
+                                "last_attempt_error": None,
                             },
                             "$unset": {
                                 "pending_salt_rescrape": "",
@@ -507,6 +528,9 @@ async def process_vendor_salt_queue_async(
                                 "resolved_at": done_now,
                                 "updated_at": done_now,
                                 "last_error": None,
+                                "last_attempt_finished_at": done_now,
+                                "last_attempt_outcome": "PACK_ONLY",
+                                "last_attempt_error": None,
                             }
                         },
                     )
@@ -528,6 +552,9 @@ async def process_vendor_salt_queue_async(
                                     "next_attempt_at": done_now,
                                     "updated_at": done_now,
                                     "last_error": None,
+                                    "last_attempt_finished_at": done_now,
+                                    "last_attempt_outcome": "PACK_ONLY",
+                                    "last_attempt_error": None,
                                 },
                                 "$unset": {
                                     "claim_token": "",

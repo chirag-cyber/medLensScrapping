@@ -23,13 +23,15 @@ storefronts emits for SEO) with a `__NEXT_DATA__` fallback. That keeps one
 parser working across platforms instead of six bespoke ones, and JSON-LD is far
 more stable than CSS class names.
 
-Pure fallback: nothing here runs unless search already missed the platform, so
-it cannot change any result search already produces.
+The recurring refresh path uses stricter structured evidence before search.
+The legacy PDP fallback is retained for discovery and unattempted platforms.
 """
 
 import html as html_lib
 import json
 import logging
+import math
+import requests
 import re
 from typing import Dict, Optional
 
@@ -253,6 +255,182 @@ def _extract_from_next(html: str) -> Optional[Dict]:
     }
 
 
+def _positive_price(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
+
+
+def _refresh_offer(html: str, url: str, previous: dict) -> Optional[Dict]:
+    """Use only a single product with an explicit, individual INR offer."""
+    products = []
+    for node in _iter_ld_objects(html):
+        types = node.get("@type", [])
+        types = [types] if isinstance(types, str) else types
+        if any(t in ("Product", "Drug", "https://schema.org/Product", "https://schema.org/Drug")
+               for t in (types or []) if isinstance(t, str)):
+            products.append(node)
+    if len(products) != 1:
+        return None
+    node = products[0]
+    declared_url = node.get("url")
+    if declared_url and (
+        not isinstance(declared_url, str)
+        or urlsplit(declared_url).hostname != urlsplit(url).hostname
+        or urlsplit(declared_url).path.rstrip("/") != urlsplit(url).path.rstrip("/")
+    ):
+        return None
+    name = node.get("name")
+    offer = node.get("offers")
+    if isinstance(offer, list) and len(offer) == 1:
+        offer = offer[0]
+    if not isinstance(name, str) or not isinstance(offer, dict):
+        return None
+    if offer.get("@type") not in (None, "Offer", "https://schema.org/Offer"):
+        return None
+    if offer.get("priceCurrency", "INR") != "INR":
+        return None
+    stock = str(offer.get("availability", "")).rsplit("/", 1)[-1].lower()
+    if stock not in ("instock", "outofstock", "soldout", "discontinued"):
+        return None
+    sale = _positive_price(offer.get("price"))
+    if sale is None:
+        return None
+    mrp = _positive_price(node.get("mrp") or offer.get("mrp")
+                          or node.get("listPrice") or offer.get("listPrice"))
+    specification = offer.get("priceSpecification")
+    if isinstance(specification, dict) and str(specification.get("priceType", "")).rsplit("/", 1)[-1] in ("ListPrice", "MSRP"):
+        if specification.get("priceCurrency", "INR") == "INR":
+            mrp = mrp or _positive_price(specification.get("price"))
+    if mrp is None and sale == _positive_price(previous.get("sale_price")):
+        mrp = _positive_price(previous.get("mrp"))
+    if mrp is None or mrp < sale:
+        return None
+    pack = node.get("packSize") or node.get("pack_size") or ""
+    return {
+        "name": _unescape(name).strip(),
+        "sale_price": sale, "mrp": mrp, "in_stock": stock == "instock",
+        "pack_size": pack if isinstance(pack, str) else "",
+    }
+
+
+def _primary_state_offer(data: dict, host: str, product_id: str) -> Optional[Dict]:
+    """Read the primary SKU and displayed price panel, never related products."""
+    if host in ("www.1mg.com", "1mg.com", "www.tata1mg.com", "tata1mg.com"):
+        try:
+            page = data["drugPageReducer"]
+            sku = page["staticData"]["sku"]
+            box = page["dynamicData"]["priceBox"]
+            prices = box["mixpanelData"]
+            if str(sku["id"]) != product_id or str(prices["sku_id"]) != product_id:
+                return None
+            name, pack, stock = sku["name"], box["packSizes"], box["isSkuInStock"]
+            sale, mrp = _positive_price(prices["list_price"]), _positive_price(prices["mrp"])
+        except (KeyError, TypeError):
+            return None
+    elif host in ("www.netmeds.com", "netmeds.com"):
+        try:
+            page = data["productDetailsPage"]
+            sku, meta = page["product"], page["product_meta"]
+            if str(sku["uid"]) != product_id or sku["name"] != meta["product_name"]:
+                return None
+            name, pack, stock = sku["name"], "", meta["sellable"]
+            marked, effective = meta["price"]["marked"], meta["price"]["effective"]
+            if any(prices["currency_code"] != "INR" or prices["min"] != prices["max"]
+                   for prices in (marked, effective)):
+                return None
+            sale, mrp = _positive_price(effective["min"]), _positive_price(marked["min"])
+        except (KeyError, TypeError):
+            return None
+    else:
+        return None
+
+    if not isinstance(name, str) or not isinstance(stock, bool) or sale is None or mrp is None or sale > mrp:
+        return None
+    return {"name": _unescape(name).strip(), "pack_size": pack if isinstance(pack, str) else "",
+            "sale_price": sale, "mrp": mrp, "in_stock": stock}
+
+
+def _refresh_state_offer(html: str, url: str) -> Optional[Dict]:
+    """Parse a complete offer on the exact saved product ID in embedded JSON."""
+    parsed_url = urlsplit(url)
+    path = parsed_url.path.rstrip("/")
+    saved_id = re.search(r"-(\d{4,})$|_([A-Za-z0-9]+)$|/dp/([A-Z0-9]{10})$", path)
+    if not saved_id:
+        return None
+    product_id_from_url = next(group for group in saved_id.groups() if group)
+    blobs = _NEXT_RE.findall(html)
+    for marker in re.finditer(r"window\.(?:__PRELOADED_STATE__|PRELOADED_STATE|__INITIAL_STATE__)\s*=\s*", html):
+        try:
+            payload, _ = json.JSONDecoder().raw_decode(html[marker.end():])
+            # 1mg serves an array containing a JSON-encoded state string.
+            if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], str):
+                payload = json.loads(payload[0])
+        except ValueError:
+            continue
+        blobs.append(json.dumps(payload))
+    candidates = []
+    for blob in blobs:
+        try:
+            data = json.loads(blob)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            primary = _primary_state_offer(data, parsed_url.hostname, product_id_from_url)
+            if primary:
+                return primary
+        # 1mg PDP supplies its current SKU in a specific drug-page object.
+        if (parsed_url.hostname in ("www.1mg.com", "1mg.com", "www.tata1mg.com", "tata1mg.com")
+                and isinstance(data, dict)):
+            drug_page = data.get("drugPage") or {}
+            drug_info = (drug_page.get("drugInfo") or {}) if isinstance(drug_page, dict) else {}
+            sku = drug_info.get("sku") if isinstance(drug_info, dict) else None
+            if isinstance(sku, dict) and str(sku.get("id")) == product_id_from_url:
+                sale = _positive_price(sku.get("discountedPrice"))
+                mrp = _positive_price(sku.get("price"))
+                name, stock = sku.get("name"), sku.get("available")
+                pack = sku.get("quantityProduct")
+                if (isinstance(name, str) and isinstance(stock, bool)
+                        and sale is not None and mrp is not None and sale <= mrp):
+                    candidates.append({
+                        "name": _unescape(name).strip(), "sale_price": sale, "mrp": mrp,
+                        "in_stock": stock, "pack_size": pack if isinstance(pack, str) else "",
+                    })
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+                continue
+            if not isinstance(node, dict):
+                continue
+            stack.extend(node.values())
+            product_id = node.get("sku_id") or node.get("product_id") or node.get("id") or node.get("skuId") or node.get("productId")
+            if str(product_id) != product_id_from_url:
+                continue
+            name = node.get("label_name") or node.get("display_name") or node.get("productName") or node.get("name")
+            prices = node.get("prices")
+            prices = prices if isinstance(prices, dict) else node
+            sale = _positive_price(prices.get("discounted_price") or prices.get("selling_price") or prices.get("salePrice"))
+            mrp = _positive_price(prices.get("mrp"))
+            stock = next((node[k] for k in ("available", "in_stock", "inStock", "isAvailable") if k in node), None)
+            if not isinstance(name, str) or sale is None or mrp is None or mrp < sale or not isinstance(stock, bool):
+                continue
+            if prices.get("currency", "INR") != "INR":
+                continue
+            pack = node.get("pack_size") or node.get("packSize") or node.get("pack_size_label") or ""
+            candidates.append({
+                "name": _unescape(name).strip(), "sale_price": sale, "mrp": mrp,
+                "in_stock": stock, "pack_size": pack if isinstance(pack, str) else "",
+            })
+    # Repeated identical copies are fine; conflicting offers require search.
+    return candidates[0] if candidates and all(row == candidates[0] for row in candidates) else None
+
+
 class PdpFetcher(BaseScraper):
     """Fetches a KNOWN product URL and parses it into a standardized price row.
 
@@ -260,6 +438,26 @@ class PdpFetcher(BaseScraper):
     (it owns the URL, so it knows which platform it came from), and extraction
     relies on markup every storefront emits rather than per-site selectors.
     """
+
+    def fetch_for_refresh(self, platform: str, url: str, previous: dict) -> Optional[Dict]:
+        """One bounded HTTP request. Uncertain evidence goes to normal search."""
+        try:
+            response = requests.get(url, timeout=(3, 6), allow_redirects=False,
+                                    headers=self._get_headers())
+            if response.status_code != 200:
+                return None
+            parsed = (_refresh_state_offer(response.text, url)
+                      or _refresh_offer(response.text, url, previous))
+        except (requests.RequestException, ValueError, TypeError):
+            return None
+        if not parsed:
+            return None
+        return {
+            **parsed, "platform": platform, "url": url,
+            "manufacturer": previous.get("manufacturer", ""),
+            "image_url": previous.get("image_url", ""),
+            "source": "verified_pdp_refresh",
+        }
 
     def fetch(self, platform: str, url: str) -> Optional[Dict]:
         """Return a standardized result dict for `url`, or None if unusable."""

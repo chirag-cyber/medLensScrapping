@@ -174,7 +174,10 @@ def is_storage_quota_error(error: Exception) -> bool:
 
 def _eligible_states(now, refresh_hours):
     return {"$or": [
-        {"sync_status": "READY"},
+        {"sync_status": "READY", "$or": [
+            {"next_sync_attempt_at": None},
+            {"next_sync_attempt_at": {"$lte": now}},
+        ]},
         {"sync_status": "SUCCESS", "last_synced_at": {"$lte": now - timedelta(hours=refresh_hours)}},
     ]}
 
@@ -339,35 +342,50 @@ def initialize_sync_states_if_needed(db, total_shards: int = 4):
     _rebalance_shards_if_needed(db, total_shards)
 
 
+SYNC_RETRY_DELAY = timedelta(hours=1)
+SYNC_MAX_FAILURES = 5
+
+
 def recover_stale_in_progress(db, stale_timeout_sec: int = 1200):
     """Sweeps expired IN_PROGRESS tasks whose runner crashed or timed out."""
     now = datetime.utcnow()
     stale_cutoff = now - timedelta(seconds=stale_timeout_sec)
     
-    res = db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority")).update_many(
-        {
-            "sync_status": "IN_PROGRESS",
-            "heartbeat_at": {"$lt": stale_cutoff}
-        },
-        {
-            "$set": {
-                "sync_status": "READY",
-                "sync_run_id": None,
-                "last_failure_reason": "HEARTBEAT_TIMEOUT_RECOVERED"
+    states = db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority"))
+    stale = {"sync_status": "IN_PROGRESS", "heartbeat_at": {"$lt": stale_cutoff}}
+    recovered = 0
+    for status, failure_filter in (
+        ("FAILED", {"sync_failure_count": {"$gte": SYNC_MAX_FAILURES - 1}}),
+        ("READY", {"$or": [
+            {"sync_failure_count": {"$lt": SYNC_MAX_FAILURES - 1}},
+            {"sync_failure_count": None},
+        ]}),
+    ):
+        result = states.update_many(
+            {**stale, **failure_filter},
+            {
+                "$set": {
+                    "sync_status": status,
+                    "sync_run_id": None,
+                    "last_failure_reason": "HEARTBEAT_TIMEOUT_RECOVERED",
+                    "last_sync_attempt_at": now,
+                    "next_sync_attempt_at": now + SYNC_RETRY_DELAY if status == "READY" else None,
+                },
+                "$inc": {"sync_failure_count": 1, "version": 1},
             },
-            "$inc": {"sync_failure_count": 1, "version": 1}
-        }
-    )
-    if res.modified_count > 0:
-        logger.warning(f"Swept and recovered {res.modified_count} stale runner claims.")
+        )
+        recovered += result.modified_count
+    if recovered:
+        logger.warning("Recovered %d stale runner claims.", recovered)
 
 
 def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, stale_timeout_sec: int = 1200,
-                       exclude_ids=None) -> list:
+                       exclude_ids=None, *, recover_stale=True) -> list:
     """
     Atomically claims READY or day-old successful medicines for shard_id.
     """
-    recover_stale_in_progress(db, stale_timeout_sec)
+    if recover_stale:
+        recover_stale_in_progress(db, stale_timeout_sec)
     now = datetime.utcnow()
     claimed_ids = []
     
@@ -387,7 +405,7 @@ def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, sta
                 },
                 "$inc": {"version": 1}
             },
-            sort=[("last_synced_at", 1)],
+            sort=[("next_sync_attempt_at", 1), ("last_synced_at", 1), ("_id", 1)],
             return_document=ReturnDocument.AFTER
         )
         if not doc:
@@ -397,11 +415,12 @@ def claim_batch_atomic(db, shard_id: int, run_id: str, batch_size: int = 10, sta
 
 
 def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout_sec: int = 1200,
-                           exclude_ids=None) -> list:
+                           exclude_ids=None, *, recover_stale=True) -> list:
     """
     Selects and claims top priority hot medicines derived from 7-day demand and staleness.
     """
-    recover_stale_in_progress(db, stale_timeout_sec)
+    if recover_stale:
+        recover_stale_in_progress(db, stale_timeout_sec)
     now = datetime.utcnow()
     seven_days_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d")
     fourteen_days_ago = (now - timedelta(days=14)).strftime("%Y-%m-%d")
@@ -474,11 +493,11 @@ def claim_hot_batch_atomic(db, run_id: str, batch_size: int = 250, stale_timeout
         last_sync = state.get("last_synced_at")
         staleness_h = (now - last_sync).total_seconds() / 3600.0 if last_sync else 168.0
         score = compute_hot_priority_score(d7, dp, staleness_h)
-        candidate_scores.append((score, med_id))
-            
-    candidate_scores.sort(key=lambda x: x[0], reverse=True)
+        candidate_scores.append((bool(state.get("sync_failure_count")), -score, med_id))
+
+    candidate_scores.sort(key=lambda candidate: candidate[:2])
     claimed = []
-    for _, med_id in candidate_scores:
+    for _, _, med_id in candidate_scores:
         if len(claimed) >= batch_size:
             break
         doc = db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority")).find_one_and_update(
@@ -553,6 +572,8 @@ def finalize_sync_atomic(
                             "last_sync_duration_ms": duration_ms,
                             "sync_failure_count": 0,
                             "last_failure_reason": None,
+                            "next_sync_attempt_at": None,
+                            "last_sync_attempt_at": now,
                             "platform_coverage": len(price_entries)
                         },
                         "$inc": {"version": 1}
@@ -642,21 +663,24 @@ def _write_prices_internal(
 def mark_sync_failure(db, med_id, run_id: str, error_reason: str):
     """Marks task as failed or ready for backoff retry."""
     now = datetime.utcnow()
-    state = db.medicine_sync_state.find_one({"_id": med_id, "sync_run_id": run_id})
+    claim = {"_id": med_id, "sync_run_id": run_id, "sync_status": "IN_PROGRESS"}
+    state = db.medicine_sync_state.find_one(claim)
     if not state:
         return
         
     failures = state.get("sync_failure_count", 0) + 1
-    new_status = "FAILED" if failures >= 5 else "READY"
+    new_status = "FAILED" if failures >= SYNC_MAX_FAILURES else "READY"
     
     db.medicine_sync_state.with_options(write_concern=WriteConcern(w="majority")).update_one(
-        {"_id": med_id, "sync_run_id": run_id},
+        claim,
         {
             "$set": {
                 "sync_status": new_status,
                 "sync_run_id": None,
                 "last_failure_reason": str(error_reason)[:500],
-                "heartbeat_at": now
+                "heartbeat_at": now,
+                "last_sync_attempt_at": now,
+                "next_sync_attempt_at": now + SYNC_RETRY_DELAY if new_status == "READY" else None,
             },
             "$inc": {"sync_failure_count": 1, "version": 1}
         }

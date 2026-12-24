@@ -45,6 +45,10 @@ class MedplusScraper(PlaywrightBaseScraper, PharmacyScraper):
     async def search_async(self, query: str) -> List[Dict]:
         return await self.retry_search(lambda: self._search_once(query))
 
+    async def search_http_async(self, query: str) -> List[Dict]:
+        html = await self.get_public_search_html(self._build_search_url(query))
+        return self._parse_html(html) if html else []
+
     @staticmethod
     def _build_query_variants(query: str) -> List[str]:
         """

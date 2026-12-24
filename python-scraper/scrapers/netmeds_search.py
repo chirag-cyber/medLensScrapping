@@ -34,6 +34,17 @@ class NetmedsSearchScraper(PlaywrightBaseScraper, PharmacyScraper):
     async def search_async(self, query: str) -> List[Dict]:
         return await self.retry_search(lambda: self._search_once(query))
 
+    async def search_http_async(self, query: str) -> List[Dict]:
+        from urllib.parse import quote
+        from bs4 import BeautifulSoup
+        url = f"{self.BASE_URL}/products?q={quote(query, safe='')}"
+        html = await self.get_public_search_html(url)
+        if not html:
+            return []
+        data = BeautifulSoup(html, "lxml").find(id="__NEXT_DATA__")
+        results = self._parse_next_data(data.get_text()) if data else []
+        return results or self._parse_dom(html)
+
     @staticmethod
     def _extract_number(text: str) -> float:
         if not text:

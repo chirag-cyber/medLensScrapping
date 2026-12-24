@@ -96,6 +96,34 @@ class QueueRecurrenceTests(unittest.TestCase):
         self.assertEqual(db_queue.claim_batch_atomic(
             self.db, 0, "run", 1, exclude_ids=[self.med_id]), [])
 
+    def test_catalogue_and_hot_leave_failed_item_in_cooldown(self):
+        self.state(25, "READY")
+        other_id = ObjectId()
+        self.db.medicine_sync_state.insert_one({"_id": other_id, "shard_id": 0, "sync_status": "READY"})
+        for medicine_id, hits in ((self.med_id, 100), (other_id, 1)):
+            self.db.demand_daily_buckets.insert_one({
+                "medicine_id": medicine_id, "date": datetime.utcnow().strftime("%Y-%m-%d"), "search_hits": hits,
+            })
+        self.assertEqual(db_queue.claim_hot_batch_atomic(self.db, "first", 1), [self.med_id])
+        db_queue.mark_sync_failure(self.db, self.med_id, "first", "NO_VALIDATED_PRICES")
+        state = self.db.medicine_sync_state.find_one({"_id": self.med_id})
+        self.assertGreater(state["next_sync_attempt_at"], datetime.utcnow())
+        self.assertEqual(db_queue.claim_hot_batch_atomic(self.db, "next", 1), [other_id])
+        self.assertEqual(db_queue.claim_batch_atomic(self.db, 0, "catalogue", 1), [])
+        self.db.medicine_sync_state.update_one({"_id": self.med_id}, {
+            "$set": {"next_sync_attempt_at": datetime.utcnow() - timedelta(seconds=1)},
+        })
+        self.assertEqual(db_queue.claim_batch_atomic(self.db, 0, "retry", 1), [self.med_id])
+
+    def test_expired_claim_stops_after_final_attempt(self):
+        self.state(25, "IN_PROGRESS")
+        self.db.medicine_sync_state.update_one({}, {"$set": {
+            "heartbeat_at": datetime.utcnow() - timedelta(hours=1),
+            "sync_failure_count": 4,
+        }})
+        self.assertEqual(db_queue.claim_batch_atomic(self.db, 0, "next", 1), [])
+        self.assertEqual(self.db.medicine_sync_state.find_one()["sync_status"], "FAILED")
+
     def test_hot_claim_continues_after_another_worker_wins_top_candidate(self):
         self.state(25, "READY")
         other_id = ObjectId()

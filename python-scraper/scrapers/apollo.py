@@ -38,6 +38,11 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
     async def search_async(self, query: str) -> List[Dict]:
         return await self.retry_search(lambda: self._search_once(query))
 
+    async def search_http_async(self, query: str) -> List[Dict]:
+        url = f"{self.BASE_URL}/search-medicines/{quote(query.strip(), safe='')}"
+        html = await self.get_public_search_html(url)
+        return self._parse_html(html) if html else []
+
     @staticmethod
     def extract_title(text_blocks: List[str], product_url: str = "") -> str:
         """Select the real medicine title from Apollo card strings, skipping UI badges and pure pack labels."""
@@ -278,9 +283,12 @@ class ApolloScraper(PlaywrightBaseScraper, PharmacyScraper):
         finally:
             await page.close()
             
+        return self._parse_html(html)
+
+    def _parse_html(self, html: str) -> List[Dict]:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, 'lxml')
-        
+
         # Apollo product cards — prefer single-product cards (must contain exactly 1 product link)
         # so an outer layout grid wrapper can never bleed prices from sibling cards.
         cards = []

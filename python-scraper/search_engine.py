@@ -221,14 +221,13 @@ def compute_relevance_score(query: str, result_name: str, result_pack_size: str 
                 # filler ("dry", "vial", "of", "powder", "for", "tablet") is omitted.
                 score -= 0.2
 
-        # Penalize conflicting single-letter brand variants (e.g. query "minokem n" vs result "minokem-f")
-        first_variant_match = None
+        # An explicit single-letter suffix is part of the medicine brand.
+        # A multi-letter variant or an unsuffixed product must not replace it.
         if len(brand_words) >= 2 and len(brand_words[1]) == 1 and brand_words[1].isalpha():
-            first_variant_match = brand_words[1]
-        if first_variant_match:
-            res_variant = re.search(rf'\b{re.escape(first_word)}[-\s]+([a-z])\b', name_lower)
-            if res_variant and res_variant.group(1) != first_variant_match:
-                score -= 0.45
+            variant = brand_words[1]
+            if not re.search(rf'(?<![a-z0-9]){re.escape(first_word)}[-\s]+{re.escape(variant)}(?![a-z0-9])',
+                             name_lower):
+                return 0.0
 
     # --- Step 3: Multi-dosage match (checks ALL strengths in query & rejects extra combo strengths) ---
     if query_dosages:
@@ -468,7 +467,12 @@ class UnifiedSearchEngine:
         # Per-platform yield tracking: name -> {"searched": int, "found": int, "errors": int, "consecutive_empty": int}
         self._platform_stats: Dict[str, Dict[str, int]] = {}
 
-    async def _search_platform(self, scraper, query: str) -> List[Dict]:
+    def record_direct_refresh(self, platform: str):
+        stat = self._platform_stats.setdefault(
+            platform, {"searched": 0, "found": 0, "errors": 0, "consecutive_empty": 0})
+        stat["direct_refreshes"] = stat.get("direct_refreshes", 0) + 1
+
+    async def _search_platform(self, scraper, query: str, http_first=False) -> List[Dict]:
         """Run search for a single platform asynchronously."""
         name = scraper.platform_name
         had_error = False
@@ -477,10 +481,24 @@ class UnifiedSearchEngine:
             # responds must not stall the whole gather() batch (and, in
             # --sync-all, the entire crawl). On timeout treat it as a 0-hit
             # search so the drift alarm still counts the query.
-            results = await asyncio.wait_for(
-                scraper.search_async(query),
-                timeout=self._config["per_platform_timeout_s"],
-            )
+            results = []
+            http_search = getattr(scraper, "search_http_async", None) if http_first else None
+            if http_search:
+                try:
+                    candidates = await asyncio.wait_for(http_search(query), timeout=9)
+                    from medicine_identity import parse_identity, is_same_medicine
+                    best = pick_best_per_platform(query, candidates)
+                    if any(is_same_medicine(parse_identity(query), parse_identity(r["name"]))
+                           and float(r.get("sale_price") or 0) > 0 for r in best):
+                        results = candidates
+                        logger.info("[%s] HTTP search matched; browser skipped.", name)
+                except Exception as exc:
+                    logger.debug("[%s] HTTP search unavailable: %s", name, exc)
+            if not results:
+                results = await asyncio.wait_for(
+                    scraper.search_async(query),
+                    timeout=self._config["per_platform_timeout_s"],
+                )
             logger.info(f"[{name}] Found {len(results)} raw results.")
         except asyncio.TimeoutError:
             had_error = True
@@ -532,7 +550,7 @@ class UnifiedSearchEngine:
             hit_rate = (stat["found"] / searched * 100.0) if searched else 0.0
             lines.append(
                 f"  {name:<12} {stat['found']:>4} hits / {searched:>4} queries "
-                f"({hit_rate:5.1f}% avg yield)"
+                f"({hit_rate:5.1f}% avg yield), {stat.get('direct_refreshes', 0)} direct refreshes"
             )
         if not lines:
             return "  (no searches recorded)"
@@ -591,7 +609,7 @@ class UnifiedSearchEngine:
 
         return all_results
 
-    async def search_selected_async(self, query: str, scrapers: List) -> List[Dict]:
+    async def search_selected_async(self, query: str, scrapers: List, http_first=False) -> List[Dict]:
         """
         Search a SUBSET of platforms concurrently with `query`. Used for the
         exact-brand second pass: a platform that ranked the exact brand below a
@@ -602,7 +620,7 @@ class UnifiedSearchEngine:
         """
         if not scrapers:
             return []
-        tasks = [self._search_platform(scraper, query) for scraper in scrapers]
+        tasks = [self._search_platform(scraper, query, http_first=http_first) for scraper in scrapers]
         logger.info(
             f"Exact-brand retry for '{query}' across "
             f"{len(scrapers)} platform(s): "

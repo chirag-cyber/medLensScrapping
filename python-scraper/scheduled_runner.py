@@ -297,6 +297,7 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
             actual_run_id = run_id or f"{mode}_{uuid.uuid4().hex[:8]}"
 
             def claimed_ids():
+                db_queue.recover_stale_in_progress(scraper.db)
                 attempted = []
                 while len(attempted) < actual_limit:
                     if time.monotonic() >= deadline:
@@ -304,10 +305,10 @@ def run(update_clinical: bool, do_dedup: bool, dedup_apply: bool, do_llm_backfil
                         break
                     if mode == "hot":
                         claimed = db_queue.claim_hot_batch_atomic(
-                            scraper.db, actual_run_id, batch_size=1, exclude_ids=attempted)
+                            scraper.db, actual_run_id, batch_size=1, exclude_ids=attempted, recover_stale=False)
                     else:
                         claimed = db_queue.claim_batch_atomic(
-                            scraper.db, shard, actual_run_id, batch_size=1, exclude_ids=attempted)
+                            scraper.db, shard, actual_run_id, batch_size=1, exclude_ids=attempted, recover_stale=False)
                     if not claimed:
                         break
                     attempted.extend(claimed)

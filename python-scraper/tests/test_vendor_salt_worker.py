@@ -264,6 +264,24 @@ class TestVendorSaltWorker(unittest.TestCase):
         ]), "")
 
 
+    def test_new_vendor_request_precedes_popular_retry(self):
+        import mongomock
+        queue = mongomock.MongoClient().MEDSAVE.vendor_salt_queue
+        now = datetime.utcnow()
+        queue.insert_many([
+            {"identity_key": "retry", "status": "PENDING", "attempts": 0, "hit_count": 10000,
+             "created_at": now - timedelta(days=3), "last_attempt_at": now - timedelta(hours=1)},
+            {"identity_key": "new", "status": "PENDING", "attempts": 0, "hit_count": 1, "created_at": now},
+            {"identity_key": "legacy-requeue", "status": "PENDING", "attempts": 0, "hit_count": 1000,
+             "created_at": now - timedelta(days=4), "requeue_count": 2},
+        ])
+        picked = vendor_salt_worker.claim_next_vendor_salt_item(queue, now=now)
+        self.assertEqual(picked["identity_key"], "new")
+        self.assertEqual(picked["last_attempt_at"], now.replace(microsecond=now.microsecond // 1000 * 1000))
+        for identity in ("legacy-requeue", "retry"):
+            picked = vendor_salt_worker.claim_next_vendor_salt_item(queue, now=now)
+            self.assertEqual(picked["identity_key"], identity)
+
     def test_claims_highest_hit_count_resolves_clean_salt_and_pack_size(self):
         now = datetime.utcnow()
         med_id = ObjectId()

@@ -15,6 +15,7 @@ Every Playwright scraper now:
 import asyncio
 import logging
 import random
+import requests
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from playwright.async_api import BrowserContext, Page
@@ -46,6 +47,16 @@ class PlaywrightBaseScraper:
         self._context: Optional[BrowserContext] = None
         self._context_browser = None  # the Browser the cached context belongs to
         self._user_agent = random.choice(SCRAPER_CONFIG["desktop_uas"])
+
+    async def get_public_search_html(self, url: str) -> str:
+        """Try the same public search page once, without starting Chromium."""
+        try:
+            response = await asyncio.to_thread(
+                requests.get, url, timeout=(3, 6), allow_redirects=False,
+                headers={"User-Agent": self._user_agent, "Accept": "text/html"})
+            return response.text if response.status_code == 200 else ""
+        except requests.RequestException:
+            return ""
 
     # ── Lifecycle (kept for interface compatibility) ──────────────────
 
