@@ -25,6 +25,7 @@ from pymongo import MongoClient, ReturnDocument
 from medicine_identity import (
     _normalize_salt_key,
     _salt_is_molecular,
+    _strip_composition_doses,
     brand_prefix,
     is_same_medicine,
     parse_identity,
@@ -48,19 +49,7 @@ def is_valid_resolved_salt(salt: Optional[str]) -> bool:
     norm = _normalize_salt_key(cleaned)
     if not norm or not _salt_is_molecular(norm):
         return False
-    stripped = re.sub(
-        r"\(\s*\d+(?:\.\d+)?\s*(?:mg|ml|gm|mcg|iu|g|%)\s*\)",
-        " ",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    stripped = re.sub(
-        r"\d+(?:\.\d+)?\s*(?:mg|ml|gm|mcg|iu|g|%)",
-        " ",
-        stripped,
-        flags=re.IGNORECASE,
-    )
-    return _salt_is_molecular(stripped)
+    return _salt_is_molecular(_strip_composition_doses(cleaned))
 
 
 class _OneMgHttpScraper:
@@ -434,6 +423,8 @@ async def process_vendor_salt_queue_async(
 
             try:
                 syncer._last_vendor_pack_only = None
+                syncer._last_vendor_error = None
+                syncer._last_vendor_resolved_query = None
                 process_kwargs: Dict[str, Any] = {
                     "existing_med_id": None,
                     "force_clinical": True,
@@ -442,17 +433,27 @@ async def process_vendor_salt_queue_async(
                     "expand_substitutes": False,
                     "require_vendor_consensus": True,
                 }
+                from sync_and_scrape import _INVOICE_COUNT_PACK, _vendor_pack, _vendor_topical_pack
+                topical_pack = _vendor_topical_pack(original_name)
+                if _INVOICE_COUNT_PACK.search(original_name) or topical_pack:
+                    process_kwargs["vendor_invoice_name"] = original_name
                 if item.get("lookup_reason") == "pack_size" and not item.get("pending_salt_rescrape"):
                     process_kwargs["allow_pack_only"] = True
                 scraped_ok = await asyncio.wait_for(
                     syncer._process_medicine(raw_query, **process_kwargs),
                     timeout=min(ITEM_TIMEOUT_SECONDS, max(1, deadline - time.monotonic())),
                 )
-                med = find_resolved_medicine(medicines_col, raw_query, original_name, item.get("claimed_at"))
+                resolved_query = getattr(syncer, "_last_vendor_resolved_query", None) or raw_query
+                med = find_resolved_medicine(medicines_col, resolved_query, original_name, item.get("claimed_at"))
                 resolved_salt = (med or {}).get("salt", "").strip()
                 pack_only = getattr(syncer, "_last_vendor_pack_only", None)
                 if scraped_ok and med and is_valid_resolved_salt(resolved_salt):
                     done_now = datetime.utcnow()
+                    resolved_pack = item.get("pack_size") or med.get("pack_size", "") or ""
+                    if topical_pack and not item.get("pack_size"):
+                        grams = float(topical_pack["grams"])
+                        if _vendor_pack({"pack_size": resolved_pack}) == (grams, "weight"):
+                            resolved_pack = f"{grams:g} g"
                     queue_col.update_one(
                         {"_id": item["_id"], "status": "PROCESSING", "claim_token": item.get("claim_token")},
                         {
@@ -462,7 +463,7 @@ async def process_vendor_salt_queue_async(
                                 "resolved_salt": resolved_salt,
                                 "salt_evidence_sources": med.get("salt_evidence_sources", []),
                                 "dosage_form": med.get("dosage_form", "") or "",
-                                "pack_size": med.get("pack_size", "") or "",
+                                "pack_size": resolved_pack,
                                 "prescription_status": med.get("prescription_status", "") or "",
                                 "manufacturer": (
                                     med.get("manufacturer", "")
@@ -542,7 +543,7 @@ async def process_vendor_salt_queue_async(
                     else:
                         stats["resolved"] += 1
                 else:
-                    reason = (
+                    reason = getattr(syncer, "_last_vendor_error", None) or (
                         "Scraped medicine lacked valid molecular salt."
                         if med
                         else "No matching pharmacy listing or salt found."

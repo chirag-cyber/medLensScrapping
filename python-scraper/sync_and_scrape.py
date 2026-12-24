@@ -13,8 +13,11 @@ from pymongo import MongoClient
 from bson.objectid import ObjectId
 from dotenv import load_dotenv
 
-from search_engine import UnifiedSearchEngine, pick_best_per_platform
-from medicine_identity import parse_identity, is_same_medicine, brand_prefix, _salt_is_molecular, _normalize_salt_key, _units_compatible
+from search_engine import UnifiedSearchEngine, _extract_pack_spec, pick_best_per_platform
+from medicine_identity import (
+    parse_identity, is_same_medicine, brand_prefix, _salt_is_molecular, _normalize_salt_key,
+    _units_compatible, _strip_composition_doses,
+)
 
 # Define state file path
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".sync-state-python.json")
@@ -38,6 +41,87 @@ logger = logging.getLogger(__name__)
 # Load environment variables
 load_dotenv()
 MONGO_URL = os.getenv("MONGO_URL")
+
+_INVOICE_COUNT_PACK = re.compile(r"\b(\d+)(TAB(?:S|LETS?)?|CAP(?:S|SULES?)?)\s*$", re.I)
+_VENDOR_PACK_METADATA = re.compile(r"\b(\d+)\s*(?:tablet|capsule|unit)s?\b", re.I)
+_TOPICAL_FORM = r"(?:cream|ointment|gel|lotion)"
+_TOPICAL_GRAMS = re.compile(
+    rf"(?P<label>\b{_TOPICAL_FORM}\s+|\b(?:tube|jar|tub)\s+of\s+)"
+    rf"(?P<grams>\d+(?:\.\d+)?)\s*g(?:m)?\b(?=\s*$|\s+{_TOPICAL_FORM}\b)",
+    re.I,
+)
+_WEIGHT_METADATA = re.compile(r"\b(\d+(?:\.\d+)?)\s*-?\s*g(?:m)?\b", re.I)
+_PERCENTAGE = re.compile(r"(\d+(?:\.\d+)?)\s*%(?:\s*([wv])\s*/\s*([wv])\b)?", re.I)
+
+
+def _vendor_topical_pack(name):
+    return _TOPICAL_GRAMS.search(name) if re.search(rf"\b{_TOPICAL_FORM}\b", name, re.I) else None
+
+
+def _vendor_identity(name):
+    pack = _vendor_topical_pack(name)
+    if pack:
+        name = (name[:pack.start()] + pack["label"] + name[pack.end():]).strip()
+    return parse_identity(name)
+
+
+def _vendor_pack(row):
+    pack = re.sub(r"\(s\)", "s", row.get("pack_size") or "", flags=re.I)
+    count = _VENDOR_PACK_METADATA.search(pack)
+    if count:
+        return float(count[1]), "count"
+    weight = _WEIGHT_METADATA.search(pack)
+    if weight:
+        return float(weight[1]), "weight"
+    title = row.get("name") or ""
+    topical_pack = _vendor_topical_pack(title)
+    return (float(topical_pack["grams"]), "weight") if topical_pack else _extract_pack_spec(pack) or _extract_pack_spec(title)
+
+
+def _existing_topical_medicine(medicines, query, invoice_name, requested_pack):
+    identity = _vendor_identity(query)
+    prefix = brand_prefix(query)
+    if not prefix:
+        return None
+
+    compatible = []
+    for candidate in medicines.find(
+        {"normalized_name": {"$regex": f"^{re.escape(prefix)}", "$options": "i"}}
+    ):
+        title = candidate.get("name") or candidate.get("normalized_name") or ""
+        if not is_same_medicine(identity, _vendor_identity(title)):
+            continue
+        pack = _vendor_pack(candidate)
+        if pack != requested_pack and (pack or candidate.get("pack_size")):
+            continue
+        if title.casefold() == invoice_name.casefold():
+            return candidate
+        compatible.append((pack == requested_pack, candidate))
+    return max(compatible, key=lambda match: match[0])[1] if compatible else None
+
+
+def _vendor_strength(query, rows):
+    """Resolve omitted strength only when exact-brand listings agree independently."""
+    wanted = _vendor_identity(query)
+    evidence = {}
+    for row in rows:
+        actual = _vendor_identity(row.get("name") or "")
+        if not wanted.brand_tokens or actual.brand_tokens != wanted.brand_tokens:
+            continue
+        if wanted.form and actual.form and wanted.form != actual.form:
+            continue
+        if not actual.strength or any(":" not in dose for dose in actual.strength):
+            continue
+        platform = row.get("platform")
+        if platform:
+            evidence.setdefault(tuple(sorted(actual.strength)), set()).add(platform)
+    if len(evidence) != 1:
+        return ""
+    strengths, platforms = next(iter(evidence.items()))
+    if len(platforms) < 2:
+        return ""
+    return "/".join(dose.replace(":", "") for dose in strengths)
+
 
 class ScrapeAndSync:
     def __init__(self):
@@ -128,7 +212,7 @@ class ScrapeAndSync:
         if not salt_string:
             return ""
         # Remove numbers, mg, ml, gm, mcg, iu, g, % and trailing DB prose markers
-        clean = re.sub(r'\d+\.?\d*\s*(mcg|mg|ml|gm|iu|g|%)', '', salt_string, flags=re.IGNORECASE)
+        clean = _strip_composition_doses(salt_string)
         clean = re.sub(r'\b(?:as\s+its\s+main|as\s+main)\b', '', clean, flags=re.IGNORECASE)
         # Remove parentheses and split by common separators (including '/')
         clean = clean.replace('(', '').replace(')', '').replace('+', ',').replace('/', ',').replace(' and ', ',')
@@ -152,14 +236,14 @@ class ScrapeAndSync:
                 return cleaned
         return ""
 
-    def _vendor_salt_consensus(self, query, matches, clinical_info, clinical_platform):
+    def _vendor_salt_consensus(self, query, matches, clinical_info, clinical_platform, *, require_percentages=False):
         """Require independent, exact medicine evidence before updating shared clinical records."""
         from detail_scraper import _sanitize_composition
-        identity = parse_identity(query)
+        identity = _vendor_identity(query)
         evidence = {}
         for match in matches:
             platform = str(match.get("platform") or "").lower()
-            if not platform or not is_same_medicine(identity, parse_identity(match.get("name", ""))):
+            if not platform or not is_same_medicine(identity, _vendor_identity(match.get("name") or "")):
                 continue
             composition = _sanitize_composition(str(match.get("composition") or ""))
             if composition and _salt_is_molecular(self._normalize_salt(composition)):
@@ -175,7 +259,32 @@ class ScrapeAndSync:
         salts = {_normalize_salt_key(value) for value in evidence.values()}
         if len(salts) != 1:
             return "", []
-        return next(iter(evidence.values())), sorted(evidence)
+        # Compare explicitly listed ingredient strengths without dropping the
+        # dosage basis. A source listing salts only cannot corroborate percentages.
+        concentration_sources = {}
+        ingredient_doses = {}
+        for source, composition in evidence.items():
+            complete = True
+            for part in re.split(r"\s*(?:[+,]|\band\b)\s*", composition, flags=re.I):
+                percentages = list(_PERCENTAGE.finditer(part))
+                ingredient = _normalize_salt_key(part)
+                if len(percentages) != 1 or not ingredient:
+                    complete = False
+                    continue
+                percent = percentages[0]
+                dose = Decimal(percent[1])
+                basis = "".join(percent.groups()[1:]).lower() if percent[2] else ""
+                known_dose, known_basis = ingredient_doses.get(ingredient, (dose, ""))
+                if known_dose != dose or (known_basis and basis and known_basis != basis):
+                    return "", []
+                ingredient_doses[ingredient] = (dose, known_basis or basis)
+            if complete:
+                concentration_sources[source] = composition
+        if require_percentages and len(concentration_sources) < 2:
+            return "", []
+        if require_percentages:
+            return next(iter(concentration_sources.values())), sorted(concentration_sources)
+        return next(iter(concentration_sources.values() or evidence.values())), sorted(evidence)
 
     @staticmethod
     def _resolve_pack_size(clinical_info: dict, best_matches: list) -> str:
@@ -767,16 +876,56 @@ class ScrapeAndSync:
                                 verify_dropped_substitutes: bool = False,
                                 expand_substitutes: bool = False,
                                 require_vendor_consensus: bool = False,
-                                allow_pack_only: bool = False):
+                                allow_pack_only: bool = False,
+                                vendor_invoice_name: str = ""):
         """Searches all platforms and updates MongoDB."""
         t0 = time.time()
+        requested_pack = None
+        if require_vendor_consensus:
+            self._last_vendor_error = None
+            self._last_vendor_resolved_query = None
+            self._last_vendor_pack_only = None
+            invoice_pack = _INVOICE_COUNT_PACK.search(vendor_invoice_name or query)
+            if invoice_pack:
+                requested_pack = (float(invoice_pack[1]), "count")
+                query = _INVOICE_COUNT_PACK.sub("", query).strip()
+            else:
+                original_pack = _vendor_topical_pack(vendor_invoice_name or query)
+                if original_pack:
+                    requested_pack = (float(original_pack["grams"]), "weight")
+                    query_pack = _vendor_topical_pack(query)
+                    if query_pack:
+                        query = (query[:query_pack.start()] + query_pack["label"] + query[query_pack.end():]).strip()
+                        self._last_vendor_resolved_query = query
         logger.info(f"--- Processing: '{query}' (run_id: {run_id or 'none'}) ---")
         
         # 1. Search across all platforms
         all_results = await self.engine.search_all_async(query)
         if not all_results:
+            if require_vendor_consensus:
+                self._last_vendor_error = "VENDOR_NO_PRODUCT_MATCH"
             logger.warning(f"No results found for '{query}' on any platform.")
             return False
+
+        if require_vendor_consensus and requested_pack:
+            matching_pack = [row for row in all_results if _vendor_pack(row) == requested_pack]
+            if not matching_pack:
+                self._last_vendor_error = "VENDOR_PACK_UNVERIFIED"
+                return False
+            all_results = matching_pack
+
+        topical_pack = bool(requested_pack and requested_pack[1] == "weight")
+        if require_vendor_consensus and not parse_identity(query).strength and not topical_pack:
+            strength = _vendor_strength(query, all_results)
+            if strength:
+                query = f"{query} {strength}"
+                self._last_vendor_resolved_query = query
+            elif not allow_pack_only:
+                wanted = parse_identity(query)
+                exact_brand = any(parse_identity(row.get("name") or "").brand_tokens == wanted.brand_tokens
+                                  for row in all_results)
+                self._last_vendor_error = "VENDOR_STRENGTH_UNVERIFIED" if exact_brand else "VENDOR_NO_PRODUCT_MATCH"
+                return False
 
         # 2. Filter best matches
         best_matches = pick_best_per_platform(query, all_results)
@@ -797,6 +946,8 @@ class ScrapeAndSync:
                 retry_raw = await self.engine.search_selected_async(brand, missing)
                 if retry_raw:
                     all_results = all_results + retry_raw
+                    if require_vendor_consensus and requested_pack:
+                        all_results = [row for row in all_results if _vendor_pack(row) == requested_pack]
                     best_matches = pick_best_per_platform(query, all_results)
 
         # 2c. Direct-PDP third pass. Some platforms' search NEVER ranks a
@@ -809,7 +960,12 @@ class ScrapeAndSync:
         best_matches = await self._pdp_backfill(
             query, best_matches, existing_med_id, seed_urls)
 
+        if require_vendor_consensus and requested_pack:
+            best_matches = [row for row in best_matches if _vendor_pack(row) == requested_pack]
+
         if not best_matches:
+            if require_vendor_consensus:
+                self._last_vendor_error = "VENDOR_NO_PRODUCT_MATCH"
             logger.warning(f"No relevant results matched '{query}'.")
             return False
 
@@ -837,8 +993,10 @@ class ScrapeAndSync:
         self._last_vendor_pack_only = None
         if require_vendor_consensus:
             best_matches = [match for match in best_matches if is_same_medicine(
-                parse_identity(query), parse_identity(match.get("name", "")))]
-            proven_salt, evidence_sources = self._vendor_salt_consensus(query, best_matches, clinical_info, clinical_platform)
+                _vendor_identity(query), _vendor_identity(match.get("name") or ""))]
+            proven_salt, evidence_sources = self._vendor_salt_consensus(
+                query, best_matches, clinical_info, clinical_platform, require_percentages=topical_pack,
+            )
             if not proven_salt:
                 if allow_pack_only:
                     pack_only = self._resolve_pack_size(clinical_info, best_matches)
@@ -866,9 +1024,16 @@ class ScrapeAndSync:
                         }
                         logger.info("Pack-only evidence captured for %r (salt/prices untouched)", query)
                         return True
+                self._last_vendor_error = "VENDOR_SALT_UNVERIFIED"
                 logger.warning("Vendor salt lookup lacks consistent independent composition evidence for %r", query)
                 return False
             clinical_info["composition"] = proven_salt
+            if topical_pack:
+                clinical_info["pack_size"] = f"{requested_pack[0]:g} g"
+            elif requested_pack:
+                clinical_info["pack_size"] = f"{int(requested_pack[0])} " + (
+                    "capsules" if invoice_pack[2].lower().startswith("cap") else "tablets"
+                )
 
         # 3.5 Validate matches using salt comparison
         existing_med_doc = None
@@ -970,8 +1135,16 @@ class ScrapeAndSync:
             # confirm each with the structured resolver, which matches on
             # (brand, dose, form) and uses salt as a guard so unrelated drugs
             # (Mucare vs Brucare, 400 vs 600, wrong salt) can never collide.
-            existing = self.medicines_col.find_one({"normalized_name": normalized_name})
-            if not existing:
+            if topical_pack:
+                existing = _existing_topical_medicine(
+                    self.medicines_col, query, vendor_invoice_name or query, requested_pack,
+                )
+                if not existing and self.medicines_col.find_one({"normalized_name": normalized_name}):
+                    self._last_vendor_error = "VENDOR_EXISTING_PACK_CONFLICT"
+                    return False
+            else:
+                existing = self.medicines_col.find_one({"normalized_name": normalized_name})
+            if not existing and not topical_pack:
                 new_ident = parse_identity(normalized_name, salt_raw)
                 prefix = brand_prefix(normalized_name)
                 if prefix:
@@ -993,6 +1166,8 @@ class ScrapeAndSync:
                 med_doc.update(salt_evidence_sources=evidence_sources, salt_evidence_salt=salt_raw, salt_evidence_checked_at=datetime.utcnow(), salt_verified=True)
             if existing:
                 med_id = existing['_id']
+                if topical_pack:
+                    self._last_vendor_resolved_query = existing.get("normalized_name") or query
                 # Update clinical fields if empty
                 update_fields = {}
                 for k, v in med_doc.items():

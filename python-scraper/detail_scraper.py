@@ -30,7 +30,7 @@ import re
 from typing import Dict, List, Optional
 from bs4 import BeautifulSoup
 from scrapers.base import BaseScraper
-from medicine_identity import _salt_is_molecular, _normalize_salt_key
+from medicine_identity import _salt_is_molecular, _normalize_salt_key, _strip_composition_doses
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +61,7 @@ def _sanitize_composition(comp: str) -> str:
         return salvaged
     # Also accept parenthesized strengths/units (e.g. "Paracetamol (650mg)") when
     # the normalized key is molecular and raw text has no prose markers.
-    stripped_doses = re.sub(r'\(\s*\d+(?:\.\d+)?\s*(?:mg|ml|gm|mcg|iu|g|%)\s*\)', ' ', salvaged, flags=re.IGNORECASE)
-    stripped_doses = re.sub(r'\d+(?:\.\d+)?\s*(?:mg|ml|gm|mcg|iu|g|%)', ' ', stripped_doses, flags=re.IGNORECASE)
+    stripped_doses = _strip_composition_doses(salvaged)
     if _salt_is_molecular(stripped_doses) and _salt_is_molecular(_normalize_salt_key(salvaged)):
         return salvaged
     logger.warning(f"Discarding prose composition (not a molecular salt): {comp[:60]!r}")

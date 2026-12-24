@@ -197,6 +197,15 @@ _SALT_SYNONYMS = {
 }
 
 
+_COMPOSITION_DOSE = r"\d+(?:\.\d+)?\s*(?:%(?:\s*[wv]\s*/\s*[wv]\b)?|mcg\b|mg\b|ml\b|gm\b|g\b|iu\b)"
+_COMPOSITION_DOSE_RE = re.compile(rf"\(\s*{_COMPOSITION_DOSE}\s*\)|{_COMPOSITION_DOSE}", re.I)
+
+
+def _strip_composition_doses(composition: str) -> str:
+    """Remove explicit concentrations, including the basis in labels like 1% w/w."""
+    return _COMPOSITION_DOSE_RE.sub(" ", composition)
+
+
 def _normalize_salt_key(salt: str) -> str:
     """Dosage-stripped, lowercased, sorted salt — matches the collection's
     `normalized_salt` convention (e.g. 'Ibuprofen (600mg)' -> 'ibuprofen').
@@ -209,9 +218,7 @@ def _normalize_salt_key(salt: str) -> str:
     """
     if not salt:
         return ""
-    clean = salt.lower()
-    # Drop dose figures (number + optional unit) so only molecule names remain.
-    clean = re.sub(r'\d+\.?\d*\s*(mg|ml|gm|mcg|g|%|iu)\b', ' ', clean)
+    clean = _strip_composition_doses(salt.lower())
     clean = re.sub(r'\d+\.?\d*', ' ', clean)  # any bare numbers left over
     # Normalise every combo separator to a comma.
     clean = clean.replace('(', ' ').replace(')', ' ')

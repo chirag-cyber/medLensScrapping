@@ -212,6 +212,58 @@ class TestSyncAndScrapeHelpers(unittest.TestCase):
 
 
 class TestVendorSaltWorker(unittest.TestCase):
+    def test_nadoxin_topical_pack_and_percentage_consensus(self):
+        from sync_and_scrape import _existing_topical_medicine, _vendor_identity, _vendor_pack
+        syncer = ScrapeAndSync.__new__(ScrapeAndSync)
+        composition = "Mometasone (0.1 %) + Nadifloxacin (1 %) + Terbinafine (1 %)"
+        with_basis = "Mometasone 0.1% w/w + Nadifloxacin 1% w/w + Terbinafine 1% w/w"
+        query = "NADOXIN PLUS CREAM 10GM"
+        rows = [
+            {"platform": "truemeds", "name": "Nadoxin Plus Cream 10Gm", "pack_size": "Tube of 10 GM",
+             "composition": composition},
+            {"platform": "platinumrx", "name": "Nadoxin Plus Cream 10gm", "pack_size": "10 gm",
+             "composition": with_basis},
+        ]
+        self.assertFalse(_vendor_identity(query).strength)
+        self.assertEqual(_vendor_identity("Example 1g Injection").strength, ["1:g"])
+        self.assertTrue(all(_vendor_pack(row) == (10, "weight") for row in rows))
+        self.assertIsNone(_vendor_pack({"name": "Nadoxin Plus Cream"}))
+        legacy = {"name": "nadoxin plus cream 10gm", "normalized_name": "nadoxin plus 10gm",
+                  "pack_size": "10-g", "strength": "0.1% + 1% + 1%"}
+        medicines = MagicMock()
+        medicines.find.return_value = [
+            {"name": "Nadoxin Plus Cream 15gm", "pack_size": "15 g"},
+            {"name": "Nadoxin Plus Cream", "pack_size": "10 g"},
+            legacy,
+        ]
+        self.assertIs(_existing_topical_medicine(medicines, "Nadoxin Plus Cream", query, (10, "weight")), legacy)
+        self.assertEqual(legacy["pack_size"], "10-g")
+        self.assertTrue(vendor_salt_worker.is_valid_resolved_salt(with_basis))
+        def consensus(matches):
+            return syncer._vendor_salt_consensus(query, matches, {}, None, require_percentages=True)
+        self.assertEqual(consensus(rows), (composition, ["platinumrx", "truemeds"]))
+        self.assertEqual(consensus(rows[:1]), ("", []))
+        self.assertEqual(consensus([rows[0], {**rows[1], "composition": with_basis.replace("0.1%", "1%")}]), ("", []))
+        self.assertEqual(consensus([rows[0], {**rows[1], "name": "Nadoxin Cream 10gm"}]), ("", []))
+
+
+    def test_glued_pack_count_and_two_source_strength_are_separate(self):
+        from sync_and_scrape import _INVOICE_COUNT_PACK, _vendor_pack, _vendor_strength
+
+        self.assertEqual(_INVOICE_COUNT_PACK.search("KETOFORD DT 10TAB")[1], "10")
+        self.assertIsNone(_INVOICE_COUNT_PACK.search("DOLO 650 Tablet"))
+        first = {"name": "Ketoford DT 10mg Tablet 10s", "pack_size": "10 Tablet(s) in Strip", "platform": "pharmeasy"}
+        second = {**first, "platform": "platinumrx"}
+        self.assertEqual(_vendor_pack(first), (10, "count"))
+        self.assertEqual(_vendor_strength("Ketoford DT", [first, second]), "10mg")
+        self.assertEqual(_vendor_strength("Ketoford DT", [first, first]), "")
+        self.assertEqual(_vendor_strength("Ketoford DT", [first, {**second, "name": "Ketoford DT 20mg Tablet"}]), "")
+        self.assertEqual(_vendor_strength("Ketoford DT", [first, {**second, "name": "Ketoford MX 10mg Tablet"}]), "")
+        self.assertEqual(_vendor_strength("Ketoford DT", [
+            {"name": "Ketoford DT Tablet 10", "platform": "truemeds"}, first,
+        ]), "")
+
+
     def test_claims_highest_hit_count_resolves_clean_salt_and_pack_size(self):
         now = datetime.utcnow()
         med_id = ObjectId()
