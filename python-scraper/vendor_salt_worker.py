@@ -451,10 +451,13 @@ async def process_vendor_salt_queue_async(
                     "expand_substitutes": False,
                     "require_vendor_consensus": True,
                 }
-                from sync_and_scrape import _INVOICE_COUNT_PACK, _vendor_pack, _vendor_topical_pack
+                from sync_and_scrape import _vendor_pack, _vendor_topical_pack
                 topical_pack = _vendor_topical_pack(original_name)
-                if _INVOICE_COUNT_PACK.search(original_name) or topical_pack:
-                    process_kwargs["vendor_invoice_name"] = original_name
+                process_kwargs["vendor_invoice_name"] = original_name
+                if item.get("packing"):
+                    process_kwargs["vendor_invoice_pack"] = item["packing"]
+                if item.get("vendor_reference_url"):
+                    process_kwargs["vendor_reference_url"] = item["vendor_reference_url"]
                 if item.get("lookup_reason") == "pack_size" and not item.get("pending_salt_rescrape"):
                     process_kwargs["allow_pack_only"] = True
                 scraped_ok = await asyncio.wait_for(

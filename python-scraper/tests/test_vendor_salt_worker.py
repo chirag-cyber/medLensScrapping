@@ -212,8 +212,44 @@ class TestSyncAndScrapeHelpers(unittest.TestCase):
 
 
 class TestVendorSaltWorker(unittest.TestCase):
+    def test_vendor_invoice_dose_is_not_mistaken_for_pack(self):
+        from sync_and_scrape import _vendor_invoice_query
+
+        self.assertEqual(
+            _vendor_invoice_query("TOFAVIR-5 TAB", "TOFAVIR-5 TAB 1*10", "1*10"),
+            ("TOFAVIR-5 TAB", (10, "count"), "tablets"),
+        )
+        self.assertEqual(
+            _vendor_invoice_query("HEPAMINE-FORTE SUSP 1*200MI", "", None),
+            ("HEPAMINE-FORTE SUSP", (200, "volume"), "ml"),
+        )
+        self.assertEqual(
+            _vendor_invoice_query("GABAVIR-NT-400 1*10TAB", "", ""),
+            ("GABAVIR-NT-400", (10, "count"), "tablets"),
+        )
+        self.assertEqual(
+            _vendor_invoice_query("Example Injection 1g", "", ""),
+            ("Example Injection 1g", None, ""),
+        )
+
+    def test_reviewed_reference_requires_exact_url_and_labeled_composition(self):
+        from scrapers.vendor_reference import fetch_vendor_reference
+        url = "https://www.medibuddy.in/order-medicines/tofavir-5mg-tablet-1000628235"
+        html = f'''<script type="application/ld+json">{{"@type":"Drug","url":"{url}",
+            "name":"Tofavir 5mg Tablet","manufacturer":{{"name":"Sanios Pharmaceuticals"}}}}</script>
+            <div><p>Composition</p><p>Tofacitinib(5mg)</p></div>'''
+        with patch("scrapers.vendor_reference.requests.get") as request:
+            request.return_value = types.SimpleNamespace(status_code=200, text=html)
+            result = fetch_vendor_reference(url)
+            self.assertEqual(result["composition"], "Tofacitinib(5mg)")
+            self.assertEqual(result["name"], "Tofavir 5mg Tablet")
+            self.assertFalse(request.call_args.kwargs["allow_redirects"])
+            self.assertIsNone(fetch_vendor_reference("https://www.medibuddy.in.example/order-medicines/example-123"))
+            request.return_value.text = html.replace("Composition", "Description")
+            self.assertIsNone(fetch_vendor_reference(url))
+
     def test_nadoxin_topical_pack_and_percentage_consensus(self):
-        from sync_and_scrape import _existing_topical_medicine, _vendor_identity, _vendor_pack
+        from sync_and_scrape import _existing_vendor_pack_medicine, _vendor_identity, _vendor_pack
         syncer = ScrapeAndSync.__new__(ScrapeAndSync)
         composition = "Mometasone (0.1 %) + Nadifloxacin (1 %) + Terbinafine (1 %)"
         with_basis = "Mometasone 0.1% w/w + Nadifloxacin 1% w/w + Terbinafine 1% w/w"
@@ -236,7 +272,7 @@ class TestVendorSaltWorker(unittest.TestCase):
             {"name": "Nadoxin Plus Cream", "pack_size": "10 g"},
             legacy,
         ]
-        self.assertIs(_existing_topical_medicine(medicines, "Nadoxin Plus Cream", query, (10, "weight")), legacy)
+        self.assertIs(_existing_vendor_pack_medicine(medicines, "Nadoxin Plus Cream", query, (10, "weight")), legacy)
         self.assertEqual(legacy["pack_size"], "10-g")
         self.assertTrue(vendor_salt_worker.is_valid_resolved_salt(with_basis))
         def consensus(matches):
@@ -348,6 +384,7 @@ class TestVendorSaltWorker(unittest.TestCase):
             verify_dropped_substitutes=False,
             expand_substitutes=False,
             require_vendor_consensus=True,
+            vendor_invoice_name="RIFAGUT 400 10",
         )
         rifagut_item = queue_docs[1]
         self.assertEqual(rifagut_item["status"], "RESOLVED")

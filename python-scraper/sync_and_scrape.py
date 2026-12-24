@@ -55,6 +55,62 @@ _WEIGHT_METADATA = re.compile(r"\b(\d+(?:\.\d+)?)\s*-?\s*g(?:m)?\b", re.I)
 _PERCENTAGE = re.compile(r"(\d+(?:\.\d+)?)\s*%(?:\s*([wv])\s*/\s*([wv])\b)?", re.I)
 
 
+_INVOICE_PACK = re.compile(
+    r"(?:\b\d+\s*[*x×]\s*)?(?P<qty>\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>ml|mi|gm|g|tab(?:let)?s?|cap(?:sule)?s?|pcs?)?",
+    re.I,
+)
+_LIQUID_FORM = re.compile(r"\b(?:susp(?:ension)?|syrup|syp|spray|drops?)\b", re.I)
+_GLUED_FORM = re.compile(r"(?<=PLUS)(SYP|SUSP|TAB|CAP)$", re.I)
+
+
+def _vendor_invoice_query(query, invoice_name, packing):
+    """Separate printed pack sizes from medicine strengths for vendor lookup."""
+    query = _GLUED_FORM.sub(r" \1", query.strip())
+    invoice = invoice_name or query
+    topical = _vendor_topical_pack(invoice)
+    if topical:
+        query = _TOPICAL_GRAMS.sub(lambda match: match["label"], query).strip()
+        return query, (float(topical["grams"]), "weight"), "g"
+
+    count = _INVOICE_COUNT_PACK.search(invoice)
+    if count:
+        unit = "capsules" if count[2].lower().startswith("cap") else "tablets"
+        # Remove the multiplier along with the count when present in the query.
+        query_count = _INVOICE_COUNT_PACK.search(query)
+        if query_count:
+            query = re.sub(r"\b\d+\s*[*x×]\s*$", "", query[:query_count.start()]).strip()
+        return query, (float(count[1]), "count"), unit
+
+    # A leading multiplier or explicit volume/weight label is required when
+    # inferring a pack from the title. In particular, 'TOFAVIR-5 TAB' is a dose.
+    trailing = re.search(r"(?<=\s)((?:\d+\s*[*x×]\s*\d+(?:\.\d+)?\s*(?:[a-z]+)?|"
+                         r"\d+(?:\.\d+)?\s*ml))\s*$", invoice, re.I)
+    label = str(packing or "").strip()
+    if not label and trailing and (re.search(r"[*x×]", trailing[1]) or _LIQUID_FORM.search(query)):
+        label = trailing[1]
+    pack = _INVOICE_PACK.fullmatch(label)
+    if not pack:
+        return query, None, ""
+    qty = float(pack["qty"])
+    unit = (pack["unit"] or "").lower()
+    if unit == "mi" and _LIQUID_FORM.search(query):
+        unit = "ml"
+    if unit == "ml":
+        spec, rendered = (qty, "volume"), "ml"
+    elif unit in {"g", "gm"}:
+        spec, rendered = (qty, "weight"), "g"
+    elif not unit or unit.startswith(("tab", "cap")):
+        spec = (qty, "count")
+        form = _vendor_identity(query).form
+        rendered = "capsules" if unit.startswith("cap") or form == "capsule" else (
+            "tablets" if unit.startswith("tab") or form == "tablet" else "")
+    else:
+        return query, None, ""
+    query = re.sub(r"\s+" + re.escape(label) + r"\s*$", "", query, flags=re.I)
+    return query, spec, rendered
+
+
 def _vendor_topical_pack(name):
     return _TOPICAL_GRAMS.search(name) if re.search(rf"\b{_TOPICAL_FORM}\b", name, re.I) else None
 
@@ -79,7 +135,7 @@ def _vendor_pack(row):
     return (float(topical_pack["grams"]), "weight") if topical_pack else _extract_pack_spec(pack) or _extract_pack_spec(title)
 
 
-def _existing_topical_medicine(medicines, query, invoice_name, requested_pack):
+def _existing_vendor_pack_medicine(medicines, query, invoice_name, requested_pack):
     identity = _vendor_identity(query)
     prefix = brand_prefix(query)
     if not prefix:
@@ -940,26 +996,23 @@ class ScrapeAndSync:
                                 expand_substitutes: bool = False,
                                 require_vendor_consensus: bool = False,
                                 allow_pack_only: bool = False,
-                                vendor_invoice_name: str = ""):
+                                vendor_invoice_name: str = "",
+                                vendor_invoice_pack: str = "",
+                                vendor_reference_url: str = ""):
         """Searches all platforms and updates MongoDB."""
         t0 = time.time()
         requested_pack = None
+        pack_unit = ""
         if require_vendor_consensus:
             self._last_vendor_error = None
             self._last_vendor_resolved_query = None
             self._last_vendor_pack_only = None
-            invoice_pack = _INVOICE_COUNT_PACK.search(vendor_invoice_name or query)
-            if invoice_pack:
-                requested_pack = (float(invoice_pack[1]), "count")
-                query = _INVOICE_COUNT_PACK.sub("", query).strip()
-            else:
-                original_pack = _vendor_topical_pack(vendor_invoice_name or query)
-                if original_pack:
-                    requested_pack = (float(original_pack["grams"]), "weight")
-                    query_pack = _vendor_topical_pack(query)
-                    if query_pack:
-                        query = (query[:query_pack.start()] + query_pack["label"] + query[query_pack.end():]).strip()
-                        self._last_vendor_resolved_query = query
+            normalized_query, requested_pack, pack_unit = _vendor_invoice_query(
+                query, vendor_invoice_name, vendor_invoice_pack,
+            )
+            if normalized_query != query:
+                query = normalized_query
+                self._last_vendor_resolved_query = query
         logger.info(f"--- Processing: '{query}' (run_id: {run_id or 'none'}) ---")
         
         # Existing price-only refreshes may skip search where the stored SKU
@@ -982,6 +1035,17 @@ class ScrapeAndSync:
                 query, remaining, http_first=bool(attempted_direct))
         else:
             all_results = await self.engine.search_all_async(query)
+        if require_vendor_consensus:
+            bare_brand = brand_prefix(query)
+            # Try the shorter brand query before concluding that a noisy
+            # invoice title or a missing strength cannot be matched.
+            wanted = _vendor_identity(query)
+            exact_rows = [row for row in all_results if is_same_medicine(
+                wanted, _vendor_identity(row.get("name") or ""),
+            ) and (not requested_pack or _vendor_pack(row) == requested_pack)]
+            if not exact_rows and bare_brand and bare_brand != query.casefold():
+                all_results += await self.engine.search_all_async(bare_brand)
+
         if not all_results:
             if require_vendor_consensus:
                 self._last_vendor_error = "VENDOR_NO_PRODUCT_MATCH"
@@ -995,18 +1059,22 @@ class ScrapeAndSync:
                 return False
             all_results = matching_pack
 
-        topical_pack = bool(requested_pack and requested_pack[1] == "weight")
-        if require_vendor_consensus and not parse_identity(query).strength and not topical_pack:
+        topical_pack = bool(requested_pack and requested_pack[1] == "weight"
+                            and re.search(rf"\b{_TOPICAL_FORM}\b", query, re.I))
+        if require_vendor_consensus and not _vendor_identity(query).strength and not topical_pack:
             strength = _vendor_strength(query, all_results)
             if strength:
                 query = f"{query} {strength}"
                 self._last_vendor_resolved_query = query
             elif not allow_pack_only:
-                wanted = parse_identity(query)
-                exact_brand = any(parse_identity(row.get("name") or "").brand_tokens == wanted.brand_tokens
-                                  for row in all_results)
-                self._last_vendor_error = "VENDOR_STRENGTH_UNVERIFIED" if exact_brand else "VENDOR_NO_PRODUCT_MATCH"
-                return False
+                wanted = _vendor_identity(query)
+                brand_matches = [
+                    _vendor_identity(row.get("name") or "") for row in all_results
+                    if _vendor_identity(row.get("name") or "").brand_tokens == wanted.brand_tokens
+                ]
+                if not brand_matches or any(match.strength for match in brand_matches):
+                    self._last_vendor_error = "VENDOR_STRENGTH_UNVERIFIED" if brand_matches else "VENDOR_NO_PRODUCT_MATCH"
+                    return False
 
         # 2. Filter best matches
         best_matches = pick_best_per_platform(query, all_results)
@@ -1050,9 +1118,6 @@ class ScrapeAndSync:
         if require_vendor_consensus and requested_pack:
             best_matches = [row for row in best_matches if _vendor_pack(row) == requested_pack]
 
-        if require_vendor_consensus and requested_pack:
-            best_matches = [row for row in best_matches if _vendor_pack(row) == requested_pack]
-
         if not best_matches:
             if require_vendor_consensus:
                 self._last_vendor_error = "VENDOR_NO_PRODUCT_MATCH"
@@ -1084,8 +1149,17 @@ class ScrapeAndSync:
         if require_vendor_consensus:
             best_matches = [match for match in best_matches if is_same_medicine(
                 _vendor_identity(query), _vendor_identity(match.get("name") or ""))]
+            evidence_rows = best_matches
+            if vendor_reference_url and best_matches:
+                from scrapers.vendor_reference import fetch_vendor_reference
+                reference = await asyncio.to_thread(fetch_vendor_reference, vendor_reference_url)
+                if reference:
+                    # Corroborate composition only. Retailer manufacturer
+                    # labels can differ, and the reviewed page cannot set pack,
+                    # manufacturer or price data on the catalogue record.
+                    evidence_rows = [*best_matches, reference]
             proven_salt, evidence_sources = self._vendor_salt_consensus(
-                query, best_matches, clinical_info, clinical_platform, require_percentages=topical_pack,
+                query, evidence_rows, clinical_info, clinical_platform, require_percentages=topical_pack,
             )
             if not proven_salt:
                 if allow_pack_only:
@@ -1118,12 +1192,8 @@ class ScrapeAndSync:
                 logger.warning("Vendor salt lookup lacks consistent independent composition evidence for %r", query)
                 return False
             clinical_info["composition"] = proven_salt
-            if topical_pack:
-                clinical_info["pack_size"] = f"{requested_pack[0]:g} g"
-            elif requested_pack:
-                clinical_info["pack_size"] = f"{int(requested_pack[0])} " + (
-                    "capsules" if invoice_pack[2].lower().startswith("cap") else "tablets"
-                )
+            if requested_pack and pack_unit:
+                clinical_info["pack_size"] = f"{requested_pack[0]:g} {pack_unit}"
 
         # 3.5 Validate matches using salt comparison
         existing_med_doc = None
@@ -1225,8 +1295,8 @@ class ScrapeAndSync:
             # confirm each with the structured resolver, which matches on
             # (brand, dose, form) and uses salt as a guard so unrelated drugs
             # (Mucare vs Brucare, 400 vs 600, wrong salt) can never collide.
-            if topical_pack:
-                existing = _existing_topical_medicine(
+            if requested_pack:
+                existing = _existing_vendor_pack_medicine(
                     self.medicines_col, query, vendor_invoice_name or query, requested_pack,
                 )
                 if not existing and self.medicines_col.find_one({"normalized_name": normalized_name}):
@@ -1234,7 +1304,7 @@ class ScrapeAndSync:
                     return False
             else:
                 existing = self.medicines_col.find_one({"normalized_name": normalized_name})
-            if not existing and not topical_pack:
+            if not existing and not requested_pack:
                 new_ident = parse_identity(normalized_name, salt_raw)
                 prefix = brand_prefix(normalized_name)
                 if prefix:
@@ -1256,7 +1326,7 @@ class ScrapeAndSync:
                 med_doc.update(salt_evidence_sources=evidence_sources, salt_evidence_salt=salt_raw, salt_evidence_checked_at=datetime.utcnow(), salt_verified=True)
             if existing:
                 med_id = existing['_id']
-                if topical_pack:
+                if requested_pack:
                     self._last_vendor_resolved_query = existing.get("normalized_name") or query
                 # Update clinical fields if empty
                 update_fields = {}
